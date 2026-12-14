@@ -100,6 +100,35 @@ export function buildSegmentGeometryAndColliders(def) {
                 wallMat,
                 true,
             );
+        } else if (def.openingWidth > 0) {
+            const openHalf = def.openingWidth / 2;
+            const sideSpan = halfAcross - openHalf;
+            if (sideSpan > 0.15) {
+                for (const side of [-1, 1]) {
+                    addBox(
+                        "seg-jamb-outer",
+                        side * (openHalf + sideSpan / 2),
+                        height / 2,
+                        halfAlong + WALL_THICKNESS / 2,
+                        sideSpan,
+                        height,
+                        WALL_THICKNESS,
+                        wallMat,
+                        true,
+                    );
+                }
+            }
+            addBox(
+                "seg-lintel-outer",
+                0,
+                height - 0.4,
+                halfAlong + WALL_THICKNESS / 2,
+                def.openingWidth + 0.4,
+                0.8,
+                WALL_THICKNESS,
+                wallMat,
+                false,
+            );
         }
         // Inner end (-Z) — open for module entry from tunnel
         if (!def.openInnerEnd) {
@@ -146,31 +175,69 @@ export function buildSegmentGeometryAndColliders(def) {
             );
         }
     } else {
-        // Tangential ring: along X, across Z
+        // Tangential ring / corner: along X, across Z
         halfAlong = along / 2 + overlap;
         halfAcross = across / 2;
         floorSX = halfAlong * 2;
         floorSZ = across + 0.25;
+        // Outer walls on corners may be longer than the floor to seal the wide exterior angle.
+        const outerWallSX = def.outerWallLength != null
+            ? def.outerWallLength + overlap * 2
+            : floorSX;
+        const innerWallSX = def.innerWallLength != null
+            ? def.innerWallLength + overlap * 2
+            : floorSX;
         addBox("seg-floor", 0, FLOOR_Y - 0.05, 0, floorSX, 0.12, floorSZ, floorMat, false);
         addBox("seg-ceiling", 0, height + 0.1, 0, floorSX, 0.2, floorSZ, ceilingMat, false);
 
         // Inner wall (-Z)
-        addBox(
-            "seg-inner",
-            0,
-            height / 2,
-            -halfAcross - WALL_THICKNESS / 2,
-            floorSX,
-            height,
-            WALL_THICKNESS,
-            wallMat,
-            true,
-        );
+        if (def.openInner && def.openingWidth > 0) {
+            const openHalf = def.openingWidth / 2;
+            const sideSpan = Math.max(0, innerWallSX / 2 - openHalf);
+            if (sideSpan > 0.2) {
+                for (const side of [-1, 1]) {
+                    addBox(
+                        "seg-inner-jamb",
+                        side * (openHalf + sideSpan / 2),
+                        height / 2,
+                        -halfAcross - WALL_THICKNESS / 2,
+                        sideSpan,
+                        height,
+                        WALL_THICKNESS,
+                        wallMat,
+                        true,
+                    );
+                }
+            }
+            addBox(
+                "seg-inner-lintel",
+                0,
+                height - 0.4,
+                -halfAcross - WALL_THICKNESS / 2,
+                def.openingWidth + 0.4,
+                0.8,
+                WALL_THICKNESS,
+                wallMat,
+                false,
+            );
+        } else {
+            addBox(
+                "seg-inner",
+                0,
+                height / 2,
+                -halfAcross - WALL_THICKNESS / 2,
+                innerWallSX,
+                height,
+                WALL_THICKNESS,
+                wallMat,
+                true,
+            );
+        }
 
         // Outer wall (+Z)
         if (def.openOuter && def.openingWidth > 0) {
             const openHalf = def.openingWidth / 2;
-            const sideSpan = halfAlong - openHalf;
+            const sideSpan = Math.max(0, outerWallSX / 2 - openHalf);
             if (sideSpan > 0.2) {
                 for (const side of [-1, 1]) {
                     addBox(
@@ -203,9 +270,39 @@ export function buildSegmentGeometryAndColliders(def) {
                 0,
                 height / 2,
                 halfAcross + WALL_THICKNESS / 2,
-                floorSX,
+                outerWallSX,
                 height,
                 WALL_THICKNESS,
+                wallMat,
+                true,
+            );
+        }
+
+        // Optional outer corner plugs (solid fillers beyond the corridor wall).
+        if (def.cornerOuterPlug) {
+            const plug = def.cornerOuterPlug;
+            addBox(
+                "seg-corner-outer-plug",
+                0,
+                height / 2,
+                halfAcross + WALL_THICKNESS + plug.depth / 2,
+                plug.width,
+                height,
+                plug.depth,
+                wallMat,
+                true,
+            );
+        }
+        if (def.cornerInnerPlug) {
+            const plug = def.cornerInnerPlug;
+            addBox(
+                "seg-corner-inner-plug",
+                0,
+                height / 2,
+                -halfAcross - WALL_THICKNESS - plug.depth / 2,
+                plug.width,
+                height,
+                plug.depth,
                 wallMat,
                 true,
             );

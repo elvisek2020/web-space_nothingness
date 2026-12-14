@@ -2,6 +2,7 @@ import * as THREE from "three";
 import {
     ELITE_MULTIPLIERS,
     ENEMY_TYPES,
+    FEATURES,
     GAME_CONFIG,
     PERCEPTION,
     SPAWN_GRACE_SECONDS,
@@ -13,7 +14,24 @@ import {
     alertEnemiesBySound,
     buildColliderGrid,
     canEnemySeePlayer,
+    hasLineOfSight,
 } from "./perception.js";
+import { NavRouter } from "./navigation.js";
+
+// Movement keeps a clearance of MOVE_RADIUS_RATIO·r from walls. "Stuck" must use a
+// strictly smaller probe, otherwise an enemy merely touching a wall is "inside" it
+// and gets teleported across the map.
+export const MOVE_RADIUS_RATIO = 0.75;
+export const STUCK_PROBE_RATIO = 0.6;
+// Total crawlers one summoning boss may add (prevents endless score farming).
+export const MAX_BOSS_SUMMONS = 10;
+// Airlock decompression vs. bosses: heavy damage instead of an instant kill.
+export const AIRLOCK_BOSS_DAMAGE_RATIO = 0.35;
+
+/** Yaw that makes an object's +Z axis face (dx, dz). Matches Object3D.lookAt on XZ. */
+export function headingTowards(dx, dz) {
+    return Math.atan2(dx, dz);
+}
 import {
     bossGroundY,
     calculateBallisticVelocity,
@@ -50,6 +68,13 @@ export class EnemyManager {
         this.randomSeed = levelConfig.number * 101;
         this.graceRemaining = 0;
         this.spatial = null;
+        this.router = new NavRouter(world.layoutGraph);
+        this.clock = 0;
+        this.lastLoudShot = -Infinity;
+        this.reinforcementTimer = FEATURES.reinforcements.interval;
+        this.reinforcementWaves = 0;
+        this._propsCache = null;
+        this._propsCacheKey = -1;
     }
 
     start() {
@@ -71,6 +96,7 @@ export class EnemyManager {
     }
 
     alertBySound(origin, radius, player) {
+        if (radius >= FEATURES.reinforcements.loudRadius) this.lastLoudShot = this.clock;
         return alertEnemiesBySound(origin, radius, this.enemies, player.camera.position);
     }
 
@@ -93,10 +119,16 @@ export class EnemyManager {
             elite,
             group: this._createModel(type, { ...definition, color }, elite),
             hp: Math.round(definition.hp * (stats?.hp ?? 1)),
+            maxHp: Math.round(definition.hp * (stats?.hp ?? 1)),
+            enraged: false,
+            cooldownMultiplier: 1,
+            path: null,
+            pathTimer: 0,
             radius: definition.radius,
             attackTimer: this._random() * definition.attackCooldown,
             jumpTimer: 1 + this._random() * 2,
             summonTimer: 6,
+            summonsLeft: MAX_BOSS_SUMMONS,
             hitTimer: 0,
             phase: this._random() * Math.PI * 2,
             burnRemaining: 0,
@@ -141,13 +173,13 @@ export class EnemyManager {
     }
 
     _navSpawnPool() {
-        const nodes = this.world.navNodes || [];
-        if (nodes.length) {
-            return nodes
-                .filter((node) => node.kind === "ring" || node.kind === "tunnel" || node.kind === "module")
-                .map((node) => new THREE.Vector3(node.x, 0, node.z));
-        }
-        return [...(this.world.spawnPoints || [])];
+        const nodes = (this.world.navNodes || [])
+            .filter((node) => node.kind === "ring" || node.kind === "tunnel" || node.kind === "module")
+            .map((node) => new THREE.Vector3(node.x, 0, node.z));
+        // ~10 nav nodes alone made big waves stack 3–4 enemies on one spot; the
+        // level's walkable spawn points spread them over the whole station.
+        const extra = (this.world.spawnPoints || []).map((point) => new THREE.Vector3(point.x, 0, point.z));
+        return [...nodes, ...extra];
     }
 
     _rescueIfStuck(enemy) {
@@ -161,7 +193,7 @@ export class EnemyManager {
         ) {
             return false;
         }
-        const probe = Math.max(0.7, enemy.radius * 0.85);
+        const probe = enemy.radius * STUCK_PROBE_RATIO;
         const solid = gameplayColliders(this.world.colliders);
         const parts = this.world.segmentParts || [];
         const props = solid.filter((c) => !String(c.type).startsWith("seg-"));
@@ -169,7 +201,8 @@ export class EnemyManager {
             ? isInsideSegmentParts(pos, rad, parts, props)
             : isInsideAnyCollider(pos, rad, solid));
         if (!blocked(enemy.group.position, probe)) return false;
-        const safe = this._pickSpawnPoint(enemy.definition);
+        // Genuinely embedded: move to the *nearest* free nav node, not a far one.
+        const safe = this._nearestFreePoint(enemy) || this._pickSpawnPoint(enemy.definition);
         if (!safe) return false;
         enemy.group.position.x = safe.x;
         enemy.group.position.z = safe.z;
@@ -180,6 +213,21 @@ export class EnemyManager {
             console.warn("[ORION-9] enemy still inside collider after rescue", enemy.type);
         }
         return true;
+    }
+
+    _nearestFreePoint(enemy) {
+        const position = enemy.group.position;
+        const probe = Math.max(0.7, enemy.radius * 0.85);
+        let best = null;
+        let bestDistance = Infinity;
+        this._navSpawnPool().forEach((point) => {
+            const distance = Math.hypot(point.x - position.x, point.z - position.z);
+            if (distance < bestDistance && !this._spawnBlocked(point, probe)) {
+                best = point;
+                bestDistance = distance;
+            }
+        });
+        return best ? best.clone() : null;
     }
 
     rescueStuckEnemies() {
@@ -451,6 +499,7 @@ export class EnemyManager {
 
     update(delta, elapsed, player) {
         if (!player?.active) return;
+        this.clock += delta;
         this.graceRemaining = Math.max(0, this.graceRemaining - delta);
         const passive = this.graceRemaining > 0;
         const playerPosition = player.camera.position;
@@ -481,6 +530,7 @@ export class EnemyManager {
         this._updateAcid(delta, player);
         this._updateEffects(delta);
         this._removeDeadEnemies(player);
+        if (!passive) this._updateReinforcements(delta, player);
 
         const living = this.enemies.filter((enemy) => !enemy.dead);
         if (this.started && !this.bossSpawned && living.length === 0) this._spawnBoss();
@@ -492,6 +542,7 @@ export class EnemyManager {
 
     _updateGroundEnemy(enemy, delta, elapsed, player) {
         const playerPosition = player.camera.position;
+        this._checkEnrage(enemy);
         const floorY = bossGroundY(enemy.radius, this.world.floorY ?? 0);
         const ceilingY = this.world.ceilingY ?? 6.85;
         const seesPlayer = canEnemySeePlayer(
@@ -535,6 +586,8 @@ export class EnemyManager {
                 enemy,
                 enemy.patrolDirection.clone().multiplyScalar(enemy.definition.speed * 0.35 * delta),
             );
+            // Patrolling enemies look where they walk (vision cone follows the patrol).
+            this._face(enemy, enemy.patrolDirection.x, enemy.patrolDirection.z);
             if (this._random() < delta * 0.08) {
                 enemy.patrolDirection.set(
                     this._random() - 0.5,
@@ -547,7 +600,9 @@ export class EnemyManager {
             const speedBoost = enemy.definition.jumper && enemy.jumpTimer < 0 ? 1.9 : 1;
             const speed = enemy.definition.speed * enemy.speedMultiplier * speedBoost;
             if (horizontalDistance > preferredRange || enemy.aiState === "investigate") {
-                this._moveEnemy(enemy, direction.multiplyScalar(speed * delta));
+                // Around corners follow the nav graph instead of pushing into the wall.
+                const steer = target ? this._steerTowards(enemy, target, delta) : direction;
+                this._moveEnemy(enemy, steer.multiplyScalar(speed * delta));
             } else if (enemy.definition.ranged && horizontalDistance < 5) {
                 this._moveEnemy(enemy, direction.multiplyScalar(-speed * 0.45 * delta));
             }
@@ -561,8 +616,11 @@ export class EnemyManager {
             }
         }
 
-        if (engaged) {
-            enemy.group.lookAt(playerPosition.x, enemy.group.position.y, playerPosition.z);
+        this._separate(enemy, delta);
+        if (seesPlayer) {
+            this._faceTarget(enemy, playerPosition);
+        } else if (engaged && target) {
+            this._faceTarget(enemy, enemy.path?.[0] || target);
         }
         this._animate(enemy, elapsed);
 
@@ -582,17 +640,21 @@ export class EnemyManager {
         if (engaged && enemy.attackTimer <= 0) {
             const damage = Math.round(enemy.definition.damage * enemy.damageMultiplier);
             if (enemy.definition.ranged && attackDistance <= enemy.definition.attackRange) {
-                this._fireAcid(enemy, playerPosition);
-                enemy.attackTimer = enemy.definition.attackCooldown;
+                // Spitters only shoot what they can see (no acid through bulkheads).
+                if (seesPlayer) {
+                    this._fireAcid(enemy, playerPosition);
+                    enemy.attackTimer = enemy.definition.attackCooldown * enemy.cooldownMultiplier;
+                }
             } else if (attackDistance <= enemy.definition.attackRange) {
-                player.damage(damage);
-                enemy.attackTimer = enemy.definition.attackCooldown;
+                player.damage(damage, this._source(enemy));
+                enemy.attackTimer = enemy.definition.attackCooldown * enemy.cooldownMultiplier;
             }
         }
 
-        if (enemy.definition.summons && engaged) {
+        if (enemy.definition.summons && engaged && enemy.summonsLeft > 0) {
             enemy.summonTimer -= delta;
             if (enemy.summonTimer <= 0 && this.enemies.filter((item) => !item.dead).length < 12) {
+                enemy.summonsLeft -= 2;
                 for (let index = 0; index < 2; index += 1) {
                     const offset = new THREE.Vector3((index ? 1 : -1) * 2.2, 0, 1.5);
                     this.spawn("crawler", enemy.group.position.clone().add(offset));
@@ -603,12 +665,120 @@ export class EnemyManager {
         }
     }
 
+    _source(enemy) {
+        return { position: enemy.group.position.clone(), label: enemy.definition.label };
+    }
+
+    _checkEnrage(enemy) {
+        const rage = FEATURES.bossRage;
+        if (!enemy.definition.boss || enemy.enraged || enemy.hp > enemy.maxHp * rage.hpRatio) return;
+        enemy.enraged = true;
+        enemy.speedMultiplier *= rage.speedMultiplier;
+        enemy.cooldownMultiplier *= rage.cooldownMultiplier;
+        this.audio?.bossAlarm?.();
+        this.callbacks.onBossEnraged?.(enemy.definition.label);
+    }
+
+    _clearLine(from, to) {
+        const solid = this.spatial ? [] : gameplayColliders(this.world.colliders);
+        return hasLineOfSight(from, to, solid, this.spatial);
+    }
+
+    /** Unit direction towards `target`, via nav-graph waypoints when the straight line is blocked. */
+    _steerTowards(enemy, target, delta) {
+        const position = enemy.group.position;
+        const towards = (point) => {
+            const vector = new THREE.Vector3(point.x - position.x, 0, point.z - position.z);
+            return vector.lengthSq() > 1e-6 ? vector.normalize() : enemy.patrolDirection.clone();
+        };
+        if (!this.router.ready || this._clearLine(position, target)) {
+            enemy.path = null;
+            return towards(target);
+        }
+        enemy.pathTimer -= delta;
+        if (!enemy.path?.length || enemy.pathTimer <= 0) {
+            enemy.path = this.router.route(position, target, (from, node) => this._clearLine(from, node));
+            enemy.pathTimer = 0.6;
+        }
+        while (enemy.path.length && Math.hypot(enemy.path[0].x - position.x, enemy.path[0].z - position.z) < 1.2) {
+            enemy.path.shift();
+        }
+        return towards(enemy.path[0] || target);
+    }
+
+    /** Light push away from overlapping neighbours so groups do not merge into one blob. */
+    _separate(enemy, delta) {
+        const position = enemy.group.position;
+        let pushX = 0;
+        let pushZ = 0;
+        this.enemies.forEach((other) => {
+            if (other === enemy || other.dead) return;
+            if (other.definition.ceilingStalker && other.stalkerState !== STALKER_STATES.GROUND) return;
+            const dx = position.x - other.group.position.x;
+            const dz = position.z - other.group.position.z;
+            const distance = Math.hypot(dx, dz);
+            const minimum = (enemy.radius + other.radius) * 0.9;
+            if (distance > 1e-3 && distance < minimum) {
+                const strength = (minimum - distance) / minimum;
+                pushX += (dx / distance) * strength;
+                pushZ += (dz / distance) * strength;
+            }
+        });
+        if (pushX || pushZ) this._moveEnemy(enemy, new THREE.Vector3(pushX, 0, pushZ).multiplyScalar(2.5 * delta));
+    }
+
+    _updateReinforcements(delta, player) {
+        const config = FEATURES.reinforcements;
+        if (!this.started || this.bossSpawned || this.reinforcementWaves >= config.maxWaves) return;
+        this.reinforcementTimer -= delta;
+        if (this.reinforcementTimer > 0) return;
+        const living = this.enemies.filter((enemy) => !enemy.dead).length;
+        if (!living || this.clock - this.lastLoudShot > config.loudWindow) {
+            this.reinforcementTimer = 2;
+            return;
+        }
+        const playerPosition = player.camera.position;
+        const points = this._navSpawnPool().filter((point) => (
+            Math.hypot(point.x - playerPosition.x, point.z - playerPosition.z) >= config.minDistance
+            && !this._spawnBlocked(point, 0.85)
+        ));
+        if (!points.length) {
+            this.reinforcementTimer = 5;
+            return;
+        }
+        for (let index = 0; index < config.crawlers; index += 1) {
+            const pick = points.splice(Math.floor(this._random() * points.length), 1)[0] || points[0];
+            if (pick) this.spawn("crawler", pick.clone());
+        }
+        this.reinforcementWaves += 1;
+        this.reinforcementTimer = config.interval;
+        this.callbacks.onReinforcements?.(config.crawlers);
+    }
+
+    _face(enemy, dx, dz) {
+        if (Math.abs(dx) + Math.abs(dz) < 1e-6) return;
+        enemy.group.rotation.set(0, headingTowards(dx, dz), enemy.group.rotation.z);
+    }
+
+    _faceTarget(enemy, target) {
+        this._face(enemy, target.x - enemy.group.position.x, target.z - enemy.group.position.z);
+    }
+
+    _props() {
+        // Colliders change only when barrels explode: cache by collider count.
+        if (this._propsCacheKey !== this.world.colliders.length) {
+            this._propsCache = gameplayColliders(this.world.colliders).filter(
+                (c) => !String(c.type).startsWith("seg-"),
+            );
+            this._propsCacheKey = this.world.colliders.length;
+        }
+        return this._propsCache;
+    }
+
     _moveEnemy(enemy, movement) {
-        const radius = enemy.radius * 0.75;
+        const radius = enemy.radius * MOVE_RADIUS_RATIO;
         const parts = this.world.segmentParts || [];
-        const props = gameplayColliders(this.world.colliders).filter(
-            (c) => !String(c.type).startsWith("seg-"),
-        );
+        const props = this._props();
         const next = parts.length
             ? moveWithSegmentSubsteps(
                 { x: enemy.group.position.x, z: enemy.group.position.z },
@@ -643,10 +813,15 @@ export class EnemyManager {
 
         enemy.stalkerTimer -= delta;
         enemy.soundTimer -= delta;
+        if (enemy.alertTimer > 0) enemy.alertTimer = Math.max(0, enemy.alertTimer - delta);
 
         if (enemy.stalkerState === STALKER_STATES.PATROL) {
             enemy.group.position.y = definition.ceilingY;
             model.rotation.z = Math.PI;
+            // Heard a shot but too far to leap: crawl along the ceiling towards it.
+            if (enemy.alertTimer > 0 && horizontalDistance > definition.detectionRange) {
+                enemy.patrolDirection.set(direction.x, 0, direction.z);
+            }
             const before = enemy.group.position.clone();
             this._moveEnemy(
                 enemy,
@@ -659,23 +834,26 @@ export class EnemyManager {
                     this._random() - 0.5,
                 ).normalize();
             }
-            enemy.group.lookAt(playerPosition.x, enemy.group.position.y, playerPosition.z);
+            this._faceTarget(enemy, playerPosition);
             this._animate(enemy, elapsed * 1.2);
             if (enemy.soundTimer <= 0) {
                 this.audio?.ceilingScratch(enemy.group.position);
                 enemy.soundTimer = 1.2 + this._random() * 1.6;
             }
+            const inLeapRange = horizontalDistance <= definition.detectionRange;
+            const rested = enemy.stalkerTimer <= 0;
             if (
-                (
-                    horizontalDistance <= definition.detectionRange
-                    && canEnemySeePlayer(
+                rested
+                && inLeapRange
+                && (
+                    enemy.alertTimer > 0
+                    || canEnemySeePlayer(
                         enemy,
                         player,
                         gameplayColliders(this.world.colliders),
                         this.spatial,
                     )
                 )
-                || enemy.alertTimer > 0
             ) {
                 enemy.stalkerState = STALKER_STATES.WARNING;
                 enemy.stalkerTimer = definition.warningDuration;
@@ -685,7 +863,7 @@ export class EnemyManager {
         }
 
         if (enemy.stalkerState === STALKER_STATES.WARNING) {
-            enemy.group.lookAt(playerPosition.x, enemy.group.position.y, playerPosition.z);
+            this._faceTarget(enemy, playerPosition);
             const crouch = 1 - Math.sin(
                 Math.max(0, enemy.stalkerTimer) / definition.warningDuration * Math.PI,
             ) * 0.18;
@@ -703,10 +881,17 @@ export class EnemyManager {
                     definition.jumpForce,
                     ceilingY,
                 );
+                // The player may have moved during the warning: cap the leap length.
+                const leap = new THREE.Vector3(
+                    playerPosition.x - enemy.jumpStart.x,
+                    0,
+                    playerPosition.z - enemy.jumpStart.z,
+                );
+                if (leap.length() > definition.detectionRange) leap.setLength(definition.detectionRange);
                 enemy.jumpTarget = new THREE.Vector3(
-                    playerPosition.x,
+                    enemy.jumpStart.x + leap.x,
                     limited.adjustedTargetY,
-                    playerPosition.z,
+                    enemy.jumpStart.z + leap.z,
                 );
                 const velocity = calculateBallisticVelocity(
                     enemy.jumpStart,
@@ -757,7 +942,7 @@ export class EnemyManager {
                     playerPosition.z - enemy.group.position.z,
                 );
                 if (impactDistance <= definition.attackRange + 0.9) {
-                    player.damage(definition.impactDamage);
+                    player.damage(Math.round(definition.impactDamage * enemy.damageMultiplier), this._source(enemy));
                 }
                 enemy.attackTimer = definition.attackCooldown;
             }
@@ -770,13 +955,13 @@ export class EnemyManager {
             if (horizontalDistance > definition.attackRange * 0.8) {
                 this._moveEnemy(
                     enemy,
-                    direction.multiplyScalar(definition.speed * delta),
+                    direction.multiplyScalar(definition.speed * enemy.speedMultiplier * delta),
                 );
             }
-            enemy.group.lookAt(playerPosition.x, enemy.group.position.y, playerPosition.z);
+            this._faceTarget(enemy, playerPosition);
             this._animate(enemy, elapsed * 1.35);
             if (enemy.attackTimer <= 0 && horizontalDistance <= definition.attackRange) {
-                player.damage(definition.damage);
+                player.damage(Math.round(definition.damage * enemy.damageMultiplier), this._source(enemy));
                 enemy.attackTimer = definition.attackCooldown;
             }
             if (enemy.stalkerTimer <= 0) {
@@ -888,7 +1073,8 @@ export class EnemyManager {
             if (count > 1) direction.applyAxisAngle(new THREE.Vector3(0, 1, 0), (index - 1) * 0.12);
             projectile.velocity.copy(direction).multiplyScalar(enemy.definition.boss ? 11 : 8);
             projectile.life = 4;
-            projectile.damage = enemy.definition.damage;
+            projectile.damage = Math.round(enemy.definition.damage * enemy.damageMultiplier);
+            projectile.sourceLabel = enemy.definition.label;
             this.scene.add(projectile.mesh);
             this.acidProjectiles.push(projectile);
         }
@@ -898,9 +1084,19 @@ export class EnemyManager {
     _updateAcid(delta, player) {
         this.acidProjectiles.forEach((projectile) => {
             projectile.life -= delta;
+            const from = projectile.mesh.position.clone();
             projectile.mesh.position.addScaledVector(projectile.velocity, delta);
+            // Acid splashes on walls and props instead of passing through them.
+            const solid = this.spatial ? [] : gameplayColliders(this.world.colliders);
+            if (!hasLineOfSight(from, projectile.mesh.position, solid, this.spatial)) {
+                projectile.life = 0;
+                return;
+            }
             if (projectile.mesh.position.distanceTo(player.camera.position) < projectile.radius + 0.45) {
-                player.damage(projectile.damage);
+                player.damage(projectile.damage, {
+                    position: projectile.mesh.position.clone().addScaledVector(projectile.velocity, -0.4),
+                    label: projectile.sourceLabel || "Kyselina",
+                });
                 this.effects.push(createParticleBurst(this.scene, {
                     position: projectile.mesh.position,
                     color: 0x9dff38,
@@ -957,14 +1153,20 @@ export class EnemyManager {
             }
             enemy.hitTimer = 0.09;
             this.audio?.hit();
+            this.callbacks.onHit?.(enemy.hp <= 0);
+            const shells = new Set();
             enemy.group.traverse((part) => {
-                if (part.userData.primaryShell && part.material) {
-                    const original = part.material.emissiveIntensity;
-                    part.material.emissiveIntensity = 2.5;
-                    window.setTimeout(() => {
-                        if (part.material) part.material.emissiveIntensity = original;
-                    }, 70);
-                }
+                if (part.userData.primaryShell && part.material) shells.add(part.material);
+            });
+            // Body and abdomen share one material: remember the base once, so the
+            // second restore cannot "restore" the flash value and glow forever.
+            shells.forEach((material) => {
+                material.userData.baseEmissive ??= material.emissiveIntensity;
+                material.emissiveIntensity = 2.5;
+                window.clearTimeout(material.userData.flashTimer);
+                material.userData.flashTimer = window.setTimeout(() => {
+                    material.emissiveIntensity = material.userData.baseEmissive;
+                }, 70);
             });
             if (enemy.hp <= 0) enemy.dead = true;
         });
@@ -975,7 +1177,21 @@ export class EnemyManager {
         dead.forEach((enemy) => {
             this._deathEffect(enemy.group.position, enemy.definition.color, enemy.definition.boss);
             disposeObject3D(enemy.group);
-            player.addScore(enemy.definition.score);
+            const baseScore = Math.round(enemy.definition.score * (enemy.scoreMultiplier ?? 1));
+            if (this.callbacks.onKill) {
+                this.callbacks.onKill({
+                    type: enemy.type,
+                    label: enemy.definition.label,
+                    elite: enemy.elite,
+                    boss: Boolean(enemy.definition.boss),
+                    baseScore,
+                });
+            } else {
+                player.addScore(baseScore);
+            }
+            if (enemy.elite && this._random() < FEATURES.drops.eliteChance) {
+                this.callbacks.onDrop?.(enemy.group.position.clone());
+            }
             this.audio?.enemyDeath(enemy.definition.boss);
             if (enemy.definition.boss) this.bossDefeated = true;
         });
@@ -1123,6 +1339,13 @@ export class EnemyManager {
         let killed = 0;
         this.enemies.forEach((enemy) => {
             if (!enemy.dead && enemy.group.position.distanceTo(position) <= radius) {
+                if (enemy.definition.boss) {
+                    // Bosses resist decompression: heavy damage, no instant kill.
+                    if (this.damageEnemy(enemy, enemy.definition.hp * AIRLOCK_BOSS_DAMAGE_RATIO, source)) {
+                        killed += 1;
+                    }
+                    return;
+                }
                 enemy.dead = true;
                 enemy.lastDamageSource = source;
                 killed += 1;

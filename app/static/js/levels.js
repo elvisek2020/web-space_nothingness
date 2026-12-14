@@ -79,7 +79,10 @@ export class LevelBuilder {
             }
         }
         this._buildRingSegments();
+        this._buildCornerJoints();
         this.station.tunnels.forEach((tunnel) => this._buildTunnel(tunnel));
+        this.station.hubTunnels.forEach((tunnel) => this._buildHubTunnel(tunnel));
+        this._buildHub();
         this.station.modules.forEach((mod) => this._buildModule(mod));
         if (this.station.hasBossArena) this._buildBossDome();
         this._buildHullShell();
@@ -117,7 +120,7 @@ export class LevelBuilder {
     }
 
     _material(color, options = {}) {
-        return new THREE.MeshStandardMaterial({
+        const parameters = {
             color,
             roughness: options.roughness ?? 0.72,
             metalness: options.metalness ?? 0.48,
@@ -127,8 +130,10 @@ export class LevelBuilder {
             map: options.map ?? null,
             roughnessMap: options.roughnessMap ?? null,
             normalMap: options.normalMap ?? null,
-            normalScale: options.normalMap ? new THREE.Vector2(0.45, 0.45) : undefined,
-        });
+        };
+        // Passing `normalScale: undefined` makes three.js warn for every material.
+        if (options.normalMap) parameters.normalScale = new THREE.Vector2(0.45, 0.45);
+        return new THREE.MeshStandardMaterial(parameters);
     }
 
     _texturedMaterial(kind, repeatX, repeatY, options = {}) {
@@ -177,7 +182,8 @@ export class LevelBuilder {
                 cz: z,
                 halfW: width / 2,
                 halfD: depth / 2,
-                yaw: 0,
+                // Same yaw as the mesh: an unrotated box left parts of rotated racks walk-through.
+                yaw,
             });
             this.propColliders.push(collider);
             this.colliders.push(collider);
@@ -248,6 +254,7 @@ export class LevelBuilder {
                 width: seg.width,
                 openEnds: seg.openEnds,
                 openOuter: seg.openOuter,
+                openInner: seg.openInner,
                 openingWidth: seg.openingWidth,
             }, { x: seg.cx, z: seg.cz, yaw: seg.yaw });
 
@@ -283,6 +290,74 @@ export class LevelBuilder {
                 seg.yaw,
             );
         });
+    }
+
+    _buildCornerJoints() {
+        (this.station.ring.corners || []).forEach((corner) => {
+            const placed = this._buildAndPlaceSegment({
+                id: corner.id,
+                orientation: "tangential",
+                length: corner.length,
+                width: corner.width,
+                openEnds: true,
+                openOuter: false,
+                openInner: false,
+                outerWallLength: corner.outerWallLength,
+                innerWallLength: corner.innerWallLength,
+                cornerOuterPlug: corner.cornerOuterPlug,
+                cornerInnerPlug: corner.cornerInnerPlug,
+            }, { x: corner.cx, z: corner.cz, yaw: corner.yaw });
+            this._collectSegmentFloors(placed);
+        });
+    }
+
+    _buildHubTunnel(tunnel) {
+        const placed = this._buildAndPlaceSegment({
+            id: tunnel.id,
+            orientation: "radial",
+            length: tunnel.length,
+            width: tunnel.width,
+            openInnerEnd: true,
+            openOuterEnd: true,
+        }, { x: tunnel.cx, z: tunnel.cz, yaw: tunnel.yaw });
+        this._collectSegmentFloors(placed);
+
+        const { opening } = tunnel;
+        const portal = new THREE.Mesh(
+            new THREE.RingGeometry(opening.width * 0.38, opening.width * 0.48, 16),
+            this._material(this.config.accent, {
+                emissive: this.config.accent,
+                emissiveIntensity: 0.75,
+            }),
+        );
+        portal.rotation.y = opening.yaw;
+        portal.position.set(opening.x, opening.height * 0.52, opening.z);
+        this.group.add(portal);
+    }
+
+    _buildHub() {
+        const hub = this.station.hub;
+        if (!hub) return;
+        this.moduleCenters.push(new THREE.Vector3(hub.cx, GAME_CONFIG.player.height, hub.cz));
+        const placed = this._buildAndPlaceSegment({
+            id: hub.id,
+            orientation: "radial",
+            length: hub.length,
+            width: hub.width,
+            openInnerEnd: hub.openInnerEnd,
+            openOuterEnd: hub.openOuterEnd,
+            openingWidth: hub.openingWidth,
+        }, { x: hub.cx, z: hub.cz, yaw: hub.yaw });
+        this._collectSegmentFloors(placed);
+
+        // Side openings for hub tunnels at ±X when angles include π/2 — current default is ±Z only.
+        // Decorative core pillar (non-blocking footprint for boss room feel).
+        const trim = this._material(this.config.accent, {
+            emissive: this.config.accent,
+            emissiveIntensity: VISUALS.emissive.stripIntensity * 0.35,
+            ...VISUALS.materials.trim,
+        });
+        this._box("hub-trim-ring", 0, 0.08, 0, hub.radius * 1.6, 0.1, hub.radius * 1.6, trim, false);
     }
 
     _addRingWindow(seg, wall) {
@@ -418,14 +493,16 @@ export class LevelBuilder {
     _buildBossDome() {
         const anchor = this.station.bossAnchor;
         if (!anchor) return;
-        const bossMod = this.station.modules.find((mod) => mod.id === anchor.moduleId);
+        const bossRoom = anchor.moduleId === "hub-core"
+            ? this.station.hub
+            : this.station.modules.find((mod) => mod.id === anchor.moduleId);
         const dome = this._material(0x2a353c, {
             metalness: 0.7,
             roughness: 0.35,
             transparent: true,
             opacity: 0.22,
         });
-        const radius = (bossMod?.radius ?? 5.5) * 1.35;
+        const radius = (bossRoom?.radius ?? 5.5) * 1.35;
         const mesh = new THREE.Mesh(
             new THREE.SphereGeometry(radius, 16, 10, 0, Math.PI * 2, 0, Math.PI / 2),
             dome,
@@ -607,6 +684,33 @@ export class LevelBuilder {
         ));
     }
 
+    /**
+     * Depressurised area around a module (or ring node) away from the start.
+     * The old bounding-box corner lay outside the octagonal station, so the
+     * oxygen mechanic could never trigger.
+     */
+    _createOxygenZone(halfSize = 5) {
+        const start = this._playerStart();
+        const nodes = this.station.navNodes.filter((node) => node.kind === "module");
+        const pool = nodes.length ? nodes : this.station.navNodes.filter((node) => node.kind === "ring");
+        const candidates = pool.filter((node) => (
+            Math.hypot(node.x - start.x, node.z - start.z) >= SPAWN_SAFE_RADIUS
+            && isOnWalkableFloor(node.x, node.z, { ...this.layout, modules: this.layout.modules || [] })
+        ));
+        const choice = candidates.length
+            ? candidates[Math.floor(this.random() * candidates.length)]
+            : pool[0];
+        if (!choice) return null;
+        return {
+            minX: choice.x - halfSize,
+            maxX: choice.x + halfSize,
+            minZ: choice.z - halfSize,
+            maxZ: choice.z + halfSize,
+            centerX: choice.x,
+            centerZ: choice.z,
+        };
+    }
+
     _collectFloorPoints() {
         const step = 2;
         for (let x = this.bounds.minX + 1; x <= this.bounds.maxX - 1; x += step) {
@@ -746,14 +850,7 @@ export class LevelBuilder {
             ).userData.interaction = "airlock";
         }
 
-        const oxygenZone = this.config.oxygenZone
-            ? {
-                minX: this.bounds.minX + 4,
-                maxX: this.bounds.minX + 14,
-                minZ: this.bounds.minZ + 4,
-                maxZ: this.bounds.minZ + 14,
-            }
-            : null;
+        const oxygenZone = this.config.oxygenZone ? this._createOxygenZone() : null;
 
         const survivorCount = FEATURES.survivors.countByLevel[this.config.number - 1];
         const survivorPoints = this._pickRandomFloorPoints(survivorCount, 5, {
@@ -807,9 +904,11 @@ export class LevelBuilder {
                         0,
                         this.station.bossAnchor.z,
                     ),
-                    radius: (this.station.modules.find(
-                        (mod) => mod.id === this.station.bossAnchor.moduleId,
-                    )?.radius ?? 5.5) * 1.2,
+                    radius: ((this.station.bossAnchor.moduleId === "hub-core"
+                        ? this.station.hub?.radius
+                        : this.station.modules.find(
+                            (mod) => mod.id === this.station.bossAnchor.moduleId,
+                        )?.radius) ?? 5.5) * 1.2,
                     moduleId: this.station.bossAnchor.moduleId,
                 }
                 : null,

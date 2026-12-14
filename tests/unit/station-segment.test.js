@@ -116,4 +116,68 @@ describe("v5 AABB segment (step 1–2)", () => {
         const back = localToWorld(local.x, local.z, placed.transform);
         expect(Math.hypot(back.x - escaped.x, back.z - escaped.z)).toBeLessThan(1e-9);
     });
+
+    it("seals one corner joint against outward escape (v5.1 step 1)", () => {
+        const width = 7;
+        const length = 16.57;
+        const cornerLength = width * 0.92;
+        const ringR = 20;
+        const yaw0 = 0;
+        const yaw1 = Math.PI / 4;
+        const cornerYaw = Math.PI / 8;
+
+        const seg0 = placeSegment(
+            buildSegmentGeometryAndColliders({
+                id: "ring-0",
+                orientation: "tangential",
+                length,
+                width,
+                openEnds: true,
+            }),
+            { x: Math.sin(yaw0) * ringR, z: Math.cos(yaw0) * ringR, yaw: yaw0 },
+            null,
+        );
+        const seg1 = placeSegment(
+            buildSegmentGeometryAndColliders({
+                id: "ring-1",
+                orientation: "tangential",
+                length,
+                width,
+                openEnds: true,
+            }),
+            { x: Math.sin(yaw1) * ringR, z: Math.cos(yaw1) * ringR, yaw: yaw1 },
+            null,
+        );
+        const corner = placeSegment(
+            buildSegmentGeometryAndColliders({
+                id: "corner-0",
+                orientation: "tangential",
+                length: cornerLength,
+                width,
+                openEnds: true,
+                outerWallLength: 8.5,
+                cornerOuterPlug: { width: 4.5, depth: 1.35 },
+                cornerInnerPlug: { width: 3.2, depth: 0.85 },
+            }),
+            {
+                x: Math.sin(cornerYaw) * ringR,
+                z: Math.cos(cornerYaw) * ringR,
+                yaw: cornerYaw,
+            },
+            null,
+        );
+        const parts = [seg0, seg1, corner];
+        const bounds = { minX: -60, maxX: 60, minZ: -60, maxZ: 60 };
+        const start = {
+            x: Math.sin(cornerYaw) * ringR,
+            z: Math.cos(cornerYaw) * ringR,
+        };
+        const push = {
+            x: Math.sin(cornerYaw) * 12,
+            z: Math.cos(cornerYaw) * 12,
+        };
+        const after = moveWithSegmentSubsteps(start, push, 0.45, parts, [], bounds);
+        const r = Math.hypot(after.x, after.z);
+        expect(r).toBeLessThan(ringR + width / 2 + 1.2);
+    });
 });

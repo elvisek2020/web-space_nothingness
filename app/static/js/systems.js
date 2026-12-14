@@ -234,6 +234,8 @@ export class TurretSystem {
         this.audio = audio;
         this.callbacks = callbacks;
         this.kits = 0;
+        // Upgrades between sectors: extra seconds of turret lifetime.
+        this.lifetimeBonus = 0;
         this.active = null;
     }
 
@@ -274,7 +276,7 @@ export class TurretSystem {
         this.active = {
             group,
             collider,
-            remaining: FEATURES.turret.lifetime,
+            remaining: FEATURES.turret.lifetime + this.lifetimeBonus,
             ammo: FEATURES.turret.ammo,
             cooldown: 0,
         };
@@ -387,12 +389,19 @@ export class SelfDestructSystem {
         this.graceRemaining = 0.5;
         this.audio?.selfDestructAlarm();
         this._createEscapeModule();
+        const escape = new THREE.Vector3(this.escapePoint.x, 0, this.escapePoint.z);
+        // Nav nodes 7–24 m from the escape module: always inside the station
+        // (the old fixed −Z offsets put them in the void outside the hull).
+        const nodes = (enemyManager.world?.navNodes || [])
+            .map((node) => new THREE.Vector3(node.x, 0, node.z))
+            .filter((point) => {
+                const distance = point.distanceTo(escape);
+                return distance >= 7 && distance <= 24;
+            })
+            .sort((a, b) => a.distanceTo(escape) - b.distanceTo(escape));
         for (let index = 0; index < FEATURES.selfDestruct.finalCrawlers; index += 1) {
-            enemyManager.spawn("crawler", new THREE.Vector3(
-                (index - 2) * 2.5,
-                0,
-                this.escapePoint.z - 7 - index * 2,
-            ));
+            const point = nodes.length ? nodes[index % nodes.length].clone() : null;
+            enemyManager.spawn("crawler", point);
         }
         this.callbacks.onStart?.(this.remaining);
     }

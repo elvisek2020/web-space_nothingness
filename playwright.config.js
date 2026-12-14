@@ -14,7 +14,7 @@ export default defineConfig({
         viewport: { width: 1280, height: 800 },
     },
     webServer: {
-        command: "rm -f /tmp/vetrelci-stanice-e2e.sqlite && DB_PATH=/tmp/vetrelci-stanice-e2e.sqlite .venv/bin/python -m uvicorn app.main:app --host 127.0.0.1 --port 4173",
+        command: "rm -f /tmp/vetrelci-stanice-e2e.sqlite && DB_PATH=/tmp/vetrelci-stanice-e2e.sqlite SCORE_RATE_LIMIT=1000 RUN_RATE_LIMIT=1000 MIN_SECONDS_PER_SECTOR=0 ENABLE_TEST_API=true .venv/bin/python -m uvicorn app.main:app --host 127.0.0.1 --port 4173",
         url: "http://127.0.0.1:4173/",
         reuseExistingServer: false,
         timeout: 30_000,

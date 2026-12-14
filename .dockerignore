@@ -1,5 +1,13 @@
 .git
 .gitignore
+.github
+.env
+.env.*
+!.env.example
+.cursor
+_docs
+_backup
+docs
 .venv
 __pycache__
 **/__pycache__

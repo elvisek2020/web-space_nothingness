@@ -39,7 +39,8 @@ export class RenderingPipeline {
         this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
         this.renderer.toneMappingExposure = LIGHTING.exposure;
         this.renderer.shadowMap.enabled = !testMode && this.profile.shadows;
-        this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+        // PCFSoftShadowMap is deprecated in r185 (falls back to PCF with a warning).
+        this.renderer.shadowMap.type = THREE.PCFShadowMap;
         this.renderer.shadowMap.autoUpdate = false;
         this.renderer.info.autoReset = false;
         this.renderer.setPixelRatio(this.pixelRatio);

@@ -98,8 +98,12 @@ export class PickupManager {
             pickup.group.position.y = 0.72 + Math.sin(elapsed * 2.4 + pickup.group.userData.phase) * 0.12;
             const scale = 1 + Math.sin(elapsed * 3 + pickup.group.userData.phase) * 0.035;
             pickup.group.scale.setScalar(scale);
-            if (pickup.group.position.distanceTo(player.camera.position) < GAME_CONFIG.pickup.radius
-                && this._collect(pickup, player)) {
+            // Horizontal distance: the pickup bobs at ~0.7 m, the camera is at eye height.
+            const horizontal = Math.hypot(
+                pickup.group.position.x - player.camera.position.x,
+                pickup.group.position.z - player.camera.position.z,
+            );
+            if (horizontal < GAME_CONFIG.pickup.radius && this._collect(pickup, player)) {
                 pickup.collected = true;
                 disposeObject3D(pickup.group);
             }
@@ -129,6 +133,21 @@ export class PickupManager {
             this.callbacks.onCollected?.(pickup.kind, pickup.subtype);
         }
         return collected;
+    }
+
+    /**
+     * Elite drop: ammo for a special weapon the player already owns, else a medkit.
+     * Returns the created pickup (or null).
+     */
+    addDrop(position, player) {
+        const owned = ["shotgun", "flamethrower"].filter((type) => player.unlockedWeapons?.has(type));
+        const point = new THREE.Vector3(position.x, 0.72, position.z);
+        const pickup = owned.length
+            ? this._create(point, "ammo", owned[Math.floor(this.random() * owned.length)])
+            : this._create(point, "health");
+        pickup.dropped = true;
+        this.pickups.push(pickup);
+        return pickup;
     }
 
     getRadarEntities() {

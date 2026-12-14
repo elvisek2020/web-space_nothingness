@@ -162,6 +162,12 @@ export const WEAPONS = Object.freeze({
         pellets: 1,
         spread: 0,
         soundRadius: 14,
+        // Overheat keeps infinite ammo from being the best answer to everything:
+        // ~12 shots in a row overheat, sustained fire ≈ 180 DPS instead of 243.
+        heatPerShot: 0.085,
+        coolRate: 0.45,
+        overheatLock: 1.6,
+        resumeHeat: 0.35,
     },
     shotgun: {
         key: "Digit2",
@@ -169,7 +175,7 @@ export const WEAPONS = Object.freeze({
         ammo: 18,
         ammoPickup: 10,
         cooldown: 0.72,
-        damage: 22,
+        damage: 26,
         projectileSpeed: 36,
         projectileLife: 0.7,
         projectileRadius: 0.11,
@@ -184,7 +190,7 @@ export const WEAPONS = Object.freeze({
         ammo: 100,
         ammoPickup: 45,
         cooldown: 0.075,
-        damage: 5,
+        damage: 6,
         projectileSpeed: 17,
         projectileLife: 0.55,
         projectileRadius: 0.26,
@@ -192,7 +198,7 @@ export const WEAPONS = Object.freeze({
         pellets: 2,
         spread: 0.055,
         ammoCost: 1,
-        burnDamage: 7,
+        burnDamage: 10,
         burnDuration: 3,
         soundRadius: 10,
     },
@@ -233,6 +239,23 @@ export const FEATURES = Object.freeze({
         rescueRadius: 1.4,
         score: 250,
         countByLevel: [0, 0, 1, 1, 1, 1, 2, 2, 0],
+    },
+    reinforcements: {
+        // Loud fighting calls small waves from far spawn points (pacing in long sectors).
+        interval: 40,
+        crawlers: 2,
+        maxWaves: 3,
+        loudWindow: 6,
+        loudRadius: 14,
+        minDistance: 20,
+    },
+    drops: {
+        eliteChance: 0.35,
+    },
+    bossRage: {
+        hpRatio: 0.5,
+        speedMultiplier: 1.35,
+        cooldownMultiplier: 0.7,
     },
     selfDestruct: {
         duration: 60,
@@ -586,4 +609,8 @@ export const STATION_DEFAULTS = Object.freeze({
     moduleLength: 12,
     moduleRadius: 5.5,
     partitionDepth: 0.55,
+    /** Central hub half-extent (square AABB room at origin). */
+    hubRadius: 6.5,
+    /** Two radial inward tunnels ring ↔ hub (angles in radians, snapped to π/4). */
+    hubTunnelAngles: Object.freeze([0, Math.PI]),
 });

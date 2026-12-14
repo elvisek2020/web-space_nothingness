@@ -1,9 +1,14 @@
 export class GameAudio {
+    static MASTER_VOLUME = 0.34;
+
     constructor() {
         this.context = null;
         this.master = null;
         this.ambient = null;
         this.enabled = true;
+        this.muted = false;
+        this.volume = 0.8;
+        this.paused = false;
         this.activeVoices = 0;
         this.maxVoices = 8;
         this.weaponBuffers = {};
@@ -13,11 +18,47 @@ export class GameAudio {
         if (!this.context) {
             this.context = new (window.AudioContext || window.webkitAudioContext)();
             this.master = this.context.createGain();
-            this.master.gain.value = 0.34;
+            this.master.gain.value = this._targetGain();
             this.master.connect(this.context.destination);
         }
-        if (this.context.state === "suspended") await this.context.resume();
+        if (this.context.state === "suspended" && !this.paused) await this.context.resume();
         this._startAmbient();
+    }
+
+    _targetGain() {
+        return this.muted ? 0 : GameAudio.MASTER_VOLUME * this.volume;
+    }
+
+    _applyGain() {
+        if (this.master && this.context) {
+            this.master.gain.setTargetAtTime(this._targetGain(), this.context.currentTime, 0.02);
+        }
+    }
+
+    /** Mute everything (persisted by the caller). Safe before the context exists. */
+    setMuted(muted) {
+        this.muted = Boolean(muted);
+        this._applyGain();
+    }
+
+    /** Master volume 0–1 from the settings screen. */
+    setVolume(volume) {
+        this.volume = Math.max(0, Math.min(1, Number(volume) || 0));
+        this._applyGain();
+    }
+
+    /** Low-HP heartbeat (two soft thumps). */
+    heartbeat() {
+        this._tone(62, 0.12, { type: "sine", volume: 0.2, endFrequency: 40, filter: 220 });
+        window.setTimeout(() => this._tone(55, 0.14, { type: "sine", volume: 0.16, endFrequency: 36, filter: 200 }), 170);
+    }
+
+    /** Suspend the whole graph (ambient drone included) on pause or a hidden tab. */
+    setPaused(paused) {
+        this.paused = Boolean(paused);
+        if (!this.context) return;
+        if (this.paused && this.context.state === "running") this.context.suspend().catch(() => {});
+        if (!this.paused && this.context.state === "suspended") this.context.resume().catch(() => {});
     }
 
     _startAmbient() {

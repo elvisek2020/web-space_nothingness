@@ -2,6 +2,7 @@ import * as THREE from "three";
 import { GAME_CONFIG, VISUALS, WEAPONS } from "./config.js";
 import { gameplayColliders, isInsideAnyCollider, isInsideSegmentParts, moveWithSegmentSubsteps, moveWithSubsteps } from "./collision.js";
 import { isOnWalkableFloor } from "./floor-walk.js";
+import { actionForCode, defaultSettings, isActionHeld } from "./settings.js";
 import {
     createGlowSprite,
     createParticleBurst,
@@ -14,6 +15,8 @@ import {
 } from "./visual-utils.js";
 
 const PROJECTILE_POOL_SIZE = 48;
+const BASE_LOOK_SENSITIVITY = 0.0022;
+const WEAPON_ACTIONS = { weapon1: "pulse", weapon2: "shotgun", weapon3: "flamethrower" };
 const SMOKE_POOL_SIZE = 12;
 
 export class Player {
@@ -23,8 +26,15 @@ export class Player {
         this.canvas = canvas;
         this.audio = audio;
         this.callbacks = callbacks;
-        this.hp = GAME_CONFIG.player.maxHp;
+        this.maxHp = GAME_CONFIG.player.maxHp;
+        this.hp = this.maxHp;
         this.score = 0;
+        this.settings = defaultSettings();
+        this.ammoMultiplier = 1;
+        this.heat = 0;
+        this.overheated = false;
+        // Lock counts game time (pause does not cool the barrel down faster).
+        this.overheatRemaining = 0;
         this.yaw = 0;
         this.pitch = 0;
         this.keys = new Set();
@@ -52,11 +62,12 @@ export class Player {
 
         this._onKeyDown = (event) => {
             this.keys.add(event.code);
-            if (event.repeat) return;
-            const weapon = Object.entries(WEAPONS).find(([, definition]) => definition.key === event.code);
-            if (weapon) this.selectWeapon(weapon[0]);
-            if (event.code === "KeyE") this.callbacks.onInteract?.();
-            if (event.code === "KeyT") this.callbacks.onTurret?.();
+            // Actions only while playing: not on pause / level-complete / end screens.
+            if (event.repeat || !this.active) return;
+            const action = actionForCode(this.settings, event.code);
+            if (WEAPON_ACTIONS[action]) this.selectWeapon(WEAPON_ACTIONS[action]);
+            if (action === "interact") this.callbacks.onInteract?.();
+            if (action === "turret") this.callbacks.onTurret?.();
         };
         this._onKeyUp = (event) => this.keys.delete(event.code);
         this._onMouseMove = (event) => this._look(event);
@@ -207,9 +218,14 @@ export class Player {
         this.weapon.add(this.muzzleFlash);
     }
 
-    reset(position, colliders, bounds, score = 0) {
-        this.hp = GAME_CONFIG.player.maxHp;
+    reset(position, colliders, bounds, score = 0, maxHp = GAME_CONFIG.player.maxHp) {
+        this.maxHp = maxHp;
+        this.hp = this.maxHp;
         this.score = score;
+        this.ammoMultiplier = 1;
+        this.heat = 0;
+        this.overheated = false;
+        this.overheatRemaining = 0;
         this.camera.position.copy(position);
         this.yaw = 0;
         this.pitch = 0;
@@ -224,9 +240,22 @@ export class Player {
         this.activeWeapon = "pulse";
         this._buildWeaponModel("pulse");
         this.clearProjectiles();
-        this.callbacks.onHealth?.(this.hp);
+        this.callbacks.onHealth?.(this.hp, this.maxHp);
         this.callbacks.onScore?.(this.score);
         this._notifyWeapon();
+    }
+
+    /** Raise max HP (upgrade) and heal to full. */
+    setMaxHp(maxHp) {
+        this.maxHp = maxHp;
+        this.hp = maxHp;
+        this.callbacks.onHealth?.(this.hp, this.maxHp);
+    }
+
+    /** Forget held keys and mouse button (pause, blur, tab switch) so nothing stays stuck. */
+    releaseInputs() {
+        this.keys.clear();
+        this.mouseHeld = false;
     }
 
     setWorld(position, colliders, bounds, layoutGraph = null, segmentParts = null) {
@@ -240,9 +269,9 @@ export class Player {
 
     _look(event) {
         if (!this.active || document.pointerLockElement !== this.canvas) return;
-        const sensitivity = 0.0022;
+        const sensitivity = BASE_LOOK_SENSITIVITY * (this.settings.sensitivity || 1);
         this.yaw -= event.movementX * sensitivity;
-        this.pitch -= event.movementY * sensitivity;
+        this.pitch -= event.movementY * sensitivity * (this.settings.invertY ? -1 : 1);
         this.pitch = THREE.MathUtils.clamp(this.pitch, -Math.PI / 2.15, Math.PI / 2.15);
         this.camera.rotation.set(this.pitch, this.yaw, 0, "YXZ");
     }
@@ -350,10 +379,11 @@ export class Player {
         if (!this.active) return;
         resetFrameAllocations();
         const direction = this._tmpDirection.set(0, 0, 0);
-        if (this.keys.has("KeyW") || this.keys.has("ArrowUp")) direction.z -= 1;
-        if (this.keys.has("KeyS") || this.keys.has("ArrowDown")) direction.z += 1;
-        if (this.keys.has("KeyA") || this.keys.has("ArrowLeft")) direction.x -= 1;
-        if (this.keys.has("KeyD") || this.keys.has("ArrowRight")) direction.x += 1;
+        if (isActionHeld(this.settings, this.keys, "forward")) direction.z -= 1;
+        if (isActionHeld(this.settings, this.keys, "back")) direction.z += 1;
+        if (isActionHeld(this.settings, this.keys, "left")) direction.x -= 1;
+        if (isActionHeld(this.settings, this.keys, "right")) direction.x += 1;
+        this._coolDown(delta);
         const moving = direction.lengthSq() > 0;
         if (moving) {
             direction.normalize().applyAxisAngle(new THREE.Vector3(0, 1, 0), this.yaw);
@@ -381,6 +411,19 @@ export class Player {
         );
         this._updateProjectiles(delta);
         this._updateVisualEffects(delta);
+    }
+
+    _coolDown(delta) {
+        const pulse = WEAPONS.pulse;
+        if (this.heat <= 0 && !this.overheated) return;
+        const before = this.heat;
+        this.heat = Math.max(0, this.heat - pulse.coolRate * delta);
+        this.overheatRemaining = Math.max(0, this.overheatRemaining - delta);
+        if (this.overheated && this.overheatRemaining <= 0 && this.heat <= pulse.resumeHeat) {
+            this.overheated = false;
+            this.callbacks.onHeat?.(this.heat, this.overheated);
+        }
+        if (before !== this.heat) this.callbacks.onHeat?.(this.heat, this.overheated);
     }
 
     moveBy(x, z) {
@@ -460,6 +503,10 @@ export class Player {
     shoot(now) {
         const definition = WEAPONS[this.activeWeapon];
         if (now - this.lastShot < definition.cooldown) return false;
+        if (definition.heatPerShot && this.overheated) {
+            this.callbacks.onOverheat?.();
+            return false;
+        }
         const cost = definition.ammoCost || 1;
         if (Number.isFinite(this.ammo[this.activeWeapon]) && this.ammo[this.activeWeapon] < cost) {
             this.callbacks.onEmptyWeapon?.(definition.label);
@@ -468,6 +515,15 @@ export class Player {
         this.lastShot = now;
         if (Number.isFinite(this.ammo[this.activeWeapon])) {
             this.ammo[this.activeWeapon] -= cost;
+        }
+        if (definition.heatPerShot) {
+            this.heat = Math.min(1, this.heat + definition.heatPerShot);
+            if (this.heat >= 1) {
+                this.overheated = true;
+                this.overheatRemaining = definition.overheatLock;
+                this.callbacks.onOverheat?.();
+            }
+            this.callbacks.onHeat?.(this.heat, this.overheated);
         }
         this.weaponKick = 1;
         this.muzzleLight.intensity = 12;
@@ -509,7 +565,14 @@ export class Player {
             this.scene.add(projectile.mesh);
             this.projectiles.push(projectile);
         }
+        this.callbacks.onShot?.(definition.pellets);
         this._notifyWeapon();
+        // Empty special weapon: fall back to the pulse rifle instead of clicking.
+        if (Number.isFinite(this.ammo[this.activeWeapon]) && this.ammo[this.activeWeapon] < cost) {
+            const empty = definition.label;
+            this.selectWeapon("pulse");
+            this.callbacks.onAutoSwitch?.(empty);
+        }
         return true;
     }
 
@@ -602,23 +665,28 @@ export class Player {
         }));
     }
 
-    damage(amount) {
+    /**
+     * @param {number} amount
+     * @param {{position?: {x:number,z:number}, label?: string}|null} source attacker,
+     *        used for the damage-direction indicator and the cause of death.
+     */
+    damage(amount, source = null) {
         if (!this.active || this.godmode || amount <= 0) return;
         this.hp = Math.max(0, this.hp - amount);
         this.audio?.playerHurt();
-        this.callbacks.onHealth?.(this.hp);
-        this.callbacks.onDamage?.();
+        this.callbacks.onHealth?.(this.hp, this.maxHp);
+        this.callbacks.onDamage?.(amount, source);
         if (this.hp <= 0) {
             this.active = false;
-            this.callbacks.onDeath?.();
+            this.callbacks.onDeath?.(source);
         }
     }
 
     heal(amount) {
-        if (this.hp >= GAME_CONFIG.player.maxHp) return false;
-        this.hp = Math.min(GAME_CONFIG.player.maxHp, this.hp + amount);
+        if (this.hp >= this.maxHp) return false;
+        this.hp = Math.min(this.maxHp, this.hp + amount);
         this.audio?.pickup();
-        this.callbacks.onHealth?.(this.hp);
+        this.callbacks.onHealth?.(this.hp, this.maxHp);
         this.callbacks.onHeal?.();
         return true;
     }
@@ -643,7 +711,7 @@ export class Player {
         const wasLocked = !this.unlockedWeapons.has(type);
         this.unlockedWeapons.add(type);
         if (wasLocked) {
-            this.ammo[type] = Math.max(this.ammo[type] || 0, WEAPONS[type].ammo);
+            this.ammo[type] = Math.max(this.ammo[type] || 0, Math.round(WEAPONS[type].ammo * this.ammoMultiplier));
             this.selectWeapon(type);
         }
         return wasLocked;
@@ -651,7 +719,7 @@ export class Player {
 
     addAmmo(type, amount = WEAPONS[type]?.ammoPickup || 0) {
         if (!WEAPONS[type] || !Number.isFinite(this.ammo[type])) return false;
-        this.ammo[type] += amount;
+        this.ammo[type] += Math.round(amount * this.ammoMultiplier);
         this._notifyWeapon();
         return true;
     }
@@ -674,6 +742,10 @@ export class Player {
             definition.label,
             ammo,
             this.activeWeapon,
+            {
+                unlocked: [...this.unlockedWeapons],
+                ammo: { ...this.ammo },
+            },
         );
     }
 

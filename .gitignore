@@ -12,7 +12,7 @@
 /.mypy_cache/
 /.coverage
 /htmlcov/
-/.DS_Store
+.DS_Store
 /data/*
 !/data/.gitkeep
 
@@ -20,3 +20,4 @@
 /_DOCS/
 /_backup/
 /_docs/
+.cursor/
