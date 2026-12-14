@@ -229,15 +229,32 @@ docker compose up -d --build
 
 ### Produkce (image z GHCR)
 
-V `docker-compose.yml` zakomentuj `build` a odkomentuj `image`:
+V `docker-compose.yml` zakomentuj `build` a odkomentuj `image`. Na produkci kontejner
+nepublikuje žádný port a je jen ve sdílené síti s reverzní proxy:
 
 ```yaml
 services:
   vetrelci-stanice:
-    # build:
-    #   context: .
-    #   dockerfile: Dockerfile
     image: ghcr.io/elvisek2020/web-space_nothingness:latest
+    container_name: 214-space_nothingness
+    restart: unless-stopped
+    env_file:
+      - path: .env
+        required: false
+    volumes:
+      - ./data:/app/data
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    networks:
+      - proxy_network
+
+networks:
+  proxy_network:
+    external: true
 ```
 
 Spuštění a update:
@@ -261,8 +278,37 @@ echo $GITHUB_TOKEN | docker login ghcr.io -u USERNAME --password-stdin
 
 ### Produkční server
 
-Cílová cesta je `/opt/docker/vetrelci-stanice/`. Zkopíruj projekt nebo jen
-`docker-compose.yml` a `.env`, připrav `data/` s vlastníkem `1000:1000` a spusť
-Docker Compose. V Nginx Proxy Manageru nastav upstream na host a port `8080`,
-WebSocket hra nepotřebuje. Veřejně publikuj pouze HTTPS; SQLite volume pravidelně
-zálohuj.
+| Co | Hodnota |
+|---|---|
+| Server | `SRV-CZHO-DOC3` |
+| Adresář | `/opt/docker/214_space_nothingness` (`docker-compose.yml`, `.env`, `data/`) |
+| Kontejner / služba | `214-space_nothingness` / `vetrelci-stanice` |
+| Veřejná adresa | `https://space-nothingness.elvisek.cz` |
+| Síť | jen `proxy_network`, žádný publikovaný port |
+
+Nginx Proxy Manager přeposílá na kontejner ve sdílené síti `proxy_network`
+(jméno kontejneru, port `8000`). WebSocket hra nepotřebuje. Kontejner nesmí být
+dostupný přímo z internetu: rate limit klíčuje podle IP z `X-Forwarded-For`.
+HSTS nastavuje NPM (aplikace ji záměrně neposílá). Adresář `data/` musí patřit
+UID `1000`, aplikace v něm drží `scores.db` a klíč tokenů `.run-secret` (0600).
+
+Update s možností návratu:
+
+```bash
+cd /opt/docker/214_space_nothingness
+STAMP=$(date +%Y%m%d-%H%M)
+cp docker-compose.yml docker-compose.yml.bak-$STAMP
+cp .env .env.bak-$STAMP
+docker tag ghcr.io/elvisek2020/web-space_nothingness:latest \
+  ghcr.io/elvisek2020/web-space_nothingness:rollback-$STAMP
+# Konzistentní záloha SQLite i s WAL:
+sqlite3 data/scores.db ".backup 'data/scores.db.bak-$STAMP'"
+docker compose pull
+docker compose up -d
+docker compose ps
+curl -fsS https://space-nothingness.elvisek.cz/health
+```
+
+`/health` musí vrátit `"status":"ok"` a verzi z `app/static/version.json`. Případné
+migrace databáze proběhnou automaticky při startu. Návrat: v compose nastav image
+na tag `rollback-<STAMP>`, obnov `data/scores.db` ze zálohy a `docker compose up -d`.

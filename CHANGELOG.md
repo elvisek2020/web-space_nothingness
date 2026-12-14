@@ -1,5 +1,9 @@
 # Changelog
 
+## Nevydáno
+
+- README: sekce nasazení podle skutečného produkčního serveru (adresář, kontejner, `proxy_network` bez portu, postup update s návratem).
+
 ## v6 — 2026-12-14 · revize, bezpečnost a velká vylepšení
 
 ### ✨ Novinky ve hře
