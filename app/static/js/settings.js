@@ -12,6 +12,8 @@ export const ACTIONS = Object.freeze([
     "right",
     "interact",
     "turret",
+    "flashlight",
+    "map",
     "weapon1",
     "weapon2",
     "weapon3",
@@ -26,6 +28,8 @@ export const ACTION_LABELS = Object.freeze({
     right: "Doprava",
     interact: "Interakce",
     turret: "Položit věžičku",
+    flashlight: "Baterka",
+    map: "Mapa stanice",
     weapon1: "Pulzní puška",
     weapon2: "Brokovnice",
     weapon3: "Plamenomet",
@@ -40,6 +44,9 @@ export const DEFAULT_BINDINGS = Object.freeze({
     right: ["KeyD", "ArrowRight"],
     interact: ["KeyE"],
     turret: ["KeyT"],
+    // F, M and Tab are taken or reserved; G is used by the rebinding E2E test (05 §3.7).
+    flashlight: ["KeyQ"],
+    map: ["KeyN"],
     weapon1: ["Digit1"],
     weapon2: ["Digit2"],
     weapon3: ["Digit3"],
@@ -51,6 +58,8 @@ export const LIMITS = Object.freeze({
     sensitivity: { min: 0.3, max: 2.5, step: 0.05 },
     fov: { min: 60, max: 100, step: 1 },
     volume: { min: 0, max: 1, step: 0.05 },
+    // Camera effects of the v7 look (04 §18 R-INT4): stream D reads them live.
+    cameraShake: { min: 0, max: 1, step: 0.05 },
 });
 
 // Keys the game reserves: Escape releases pointer lock, Tab/Meta belong to the OS.
@@ -62,6 +71,9 @@ export function defaultSettings() {
         invertY: false,
         fov: 72,
         volume: 0.8,
+        cameraShake: 1,
+        headBob: true,
+        filmGrain: true,
         bindings: cloneBindings(DEFAULT_BINDINGS),
     };
 }
@@ -76,18 +88,31 @@ function clamp(value, { min, max }, fallback) {
     return Math.min(max, Math.max(min, number));
 }
 
-/** Merge untrusted stored data over the defaults; never throws. */
+/**
+ * Merge untrusted stored data over the defaults; never throws.
+ * An action missing from the stored bindings (e.g. one added in a newer version)
+ * gets its default keys minus those the stored actions already use, so a key
+ * the player rebound earlier never ends up on two actions (it stays `[]` then).
+ */
 export function normalizeSettings(raw) {
     const defaults = defaultSettings();
     if (!raw || typeof raw !== "object") return defaults;
     const bindings = cloneBindings(DEFAULT_BINDINGS);
     if (raw.bindings && typeof raw.bindings === "object") {
+        const missing = [];
+        const used = new Set();
         ACTIONS.forEach((action) => {
             const codes = raw.bindings[action];
             if (Array.isArray(codes)) {
                 const valid = codes.filter((code) => typeof code === "string" && code && !RESERVED_CODES.has(code));
                 bindings[action] = [...new Set(valid)].slice(0, 2);
+                bindings[action].forEach((code) => used.add(code));
+            } else {
+                missing.push(action);
             }
+        });
+        missing.forEach((action) => {
+            bindings[action] = bindings[action].filter((code) => !used.has(code));
         });
     }
     return {
@@ -95,6 +120,9 @@ export function normalizeSettings(raw) {
         invertY: raw.invertY === true,
         fov: Math.round(clamp(raw.fov, LIMITS.fov, defaults.fov)),
         volume: clamp(raw.volume, LIMITS.volume, defaults.volume),
+        cameraShake: clamp(raw.cameraShake, LIMITS.cameraShake, defaults.cameraShake),
+        headBob: raw.headBob !== false,
+        filmGrain: raw.filmGrain !== false,
         bindings,
     };
 }
@@ -120,7 +148,13 @@ export function actionForCode(settings, code) {
 }
 
 export function isActionHeld(settings, keys, action) {
-    return (settings.bindings[action] || []).some((code) => keys.has(code));
+    // Called four times per frame by the player: a plain loop, no closure (PERF-4).
+    const codes = settings.bindings[action];
+    if (!codes) return false;
+    for (let index = 0; index < codes.length; index += 1) {
+        if (keys.has(codes[index])) return true;
+    }
+    return false;
 }
 
 /**

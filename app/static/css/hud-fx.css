@@ -1,0 +1,30 @@
+/* [D] Visual HUD effects and the flashlight indicator (#flashlight-indicator), 05 §3.7.
+   The panel itself is a .hud-panel inside .hud-right-stack (game.css, INT); the
+   flashlight controller (render/flashlight.js) toggles .hidden, .is-on and .is-off. */
+
+.hud-flashlight {
+    font-size: 0.78rem;
+    letter-spacing: 0.08em;
+    padding: 0.4rem 0.7rem;
+}
+
+.hud-flashlight strong {
+    margin-left: 0.35rem;
+    color: #eaf6ff;
+    transition: color 120ms linear, text-shadow 120ms linear;
+}
+
+.hud-flashlight.is-on strong {
+    color: #fff4d6;
+    text-shadow: 0 0 6px rgba(255, 236, 190, 0.65);
+}
+
+/* 04 §14: the switched-off flashlight dims the whole panel. */
+.hud-flashlight.is-off {
+    opacity: 0.6;
+}
+
+.hud-flashlight.is-off strong {
+    color: #7d8c95;
+    text-shadow: none;
+}

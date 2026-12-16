@@ -32,7 +32,8 @@ def test_score_validation_and_trimming(post_score):
 @pytest.mark.parametrize(
     ("payload", "expected"),
     [
-        ({"name": "A", "score": 0, "level": 1}, 201),
+        ({"name": "A", "score": 0, "level": 1}, 422),
+        ({"name": "A", "score": 1, "level": 1}, 201),
         ({"name": "X" * 20, "score": 5000, "level": 4}, 201),
         ({"name": "X" * 21, "score": 1, "level": 1}, 422),
         ({"name": "Rip\nley", "score": 1, "level": 1}, 422),
@@ -44,6 +45,25 @@ def test_score_validation_and_trimming(post_score):
 )
 def test_score_boundary_validation(post_score, payload: dict, expected: int):
     assert post_score(payload).status_code == expected
+
+
+def test_zero_score_is_rejected_before_the_token_check(client: TestClient, post_score):
+    """SEC-2: the server never stores a run without points (the client rule of game/scoring.js)."""
+    response = post_score({"name": "Zero", "score": 0, "level": 1})
+    assert response.status_code == 422
+    detail = response.json()["detail"]
+    assert detail[0]["loc"] == ["body", "score"]
+    assert detail[0]["msg"].endswith("Bez bodů se záznam do žebříčku neukládá.")
+    # Rejected by validation, so even a forged token never reaches the plausibility check.
+    forged = client.post("/api/scores", json={"name": "Zero", "score": 0, "level": 1, "token": "x"})
+    assert forged.status_code == 422
+    assert forged.json()["detail"][0]["msg"].endswith("Bez bodů se záznam do žebříčku neukládá.")
+    with SessionLocal() as session:
+        assert session.scalar(select(func.count()).select_from(Score)) == 0
+    # A daily run is no exception (rank 1 on an empty board was the reported abuse).
+    assert post_score({"name": "Zero", "score": 0, "level": 1}, mode="daily").status_code == 422
+    board = client.get("/partials/leaderboard?mode=daily")
+    assert "Zero" not in board.text
 
 
 def test_database_contains_only_accepted_scores(post_score):
@@ -69,7 +89,8 @@ def test_score_requires_run_token(client: TestClient):
 def test_leaderboard_is_sorted_limited_and_escaped(client: TestClient, post_score):
     for index in range(12):
         name = "<script>alert(1)</script>" if index == 11 else f"Hráč {index}"
-        response = post_score({"name": name[:20], "score": index * 100, "level": 2})
+        # Scores 100..1200: a run without points is never stored (SEC-2).
+        response = post_score({"name": name[:20], "score": (index + 1) * 100, "level": 2})
         assert response.status_code == 201
 
     response = client.get("/partials/leaderboard")
@@ -91,3 +112,23 @@ def test_static_assets_send_no_cache_and_index_versions_urls(client: TestClient)
     response = client.get("/static/css/game.css")
     assert response.status_code == 200
     assert response.headers.get("cache-control") == "no-cache"
+
+
+def test_index_has_v7_hud_slots_and_stream_stylesheets(client: TestClient):
+    """F0.10 (05 §3.7): HUD slots for streams B and D and their versioned stylesheets."""
+    html = client.get("/").text
+    for name in ("hud-minimap.css", "hud-fx.css"):
+        assert f'/static/css/{name}?v={APP_VERSION}"' in html
+        response = client.get(f"/static/css/{name}")
+        assert response.status_code == 200
+        assert response.headers.get("cache-control") == "no-cache"
+    # Stream stylesheets load after game.css so they can extend it.
+    assert html.index("css/game.css") < html.index("css/hud-minimap.css") < html.index("css/hud-fx.css")
+    assert '<canvas id="minimap" class="hud-minimap hidden"' in html
+    assert html.index('id="minimap"') < html.index('id="radar"')
+    assert html.index('id="boss-warning"') < html.index('id="map-overlay"')
+    assert 'id="map-overlay-canvas"' in html and 'id="map-legend"' in html
+    stack = html.index('class="hud-right-stack"')
+    assert stack < html.index('id="flashlight-indicator"') < html.index('id="turret-panel"')
+    # Strict CSP: the slots carry no inline styles.
+    assert "style=" not in html

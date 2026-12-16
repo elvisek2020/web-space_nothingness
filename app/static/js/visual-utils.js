@@ -1,23 +1,36 @@
 import * as THREE from "three";
+import { noteAllocation } from "./core/perf.js";
 import { TextureLibrary } from "./textures.js";
 
+// The allocation counter lives in core/perf.js; re-exported for existing importers.
+export { getFrameAllocations, noteAllocation, resetFrameAllocations } from "./core/perf.js";
+
 let visualContext = null;
-let frameAllocations = 0;
 const particlePool = [];
 const MAX_PARTICLE_POOL = 24;
 
-export function noteAllocation(count = 1) {
-    frameAllocations += count;
+/**
+ * [D] Effects backend of the v7 look (D9, 04 §10.1 compatibility): the effects facade
+ * (visuals/fx/impact-fx.js) installs it through render/visuals-install.js. With a
+ * backend the four helpers below keep their signatures and draw into the session's
+ * fixed pools; without one (legacy look) they work exactly as before.
+ *   burst(parent, options) → handle | null       (null: legacy path, e.g. prewarm groups)
+ *   shockwave(parent, position, color) → handle | null
+ *   glowSprite(color, scale, opacity) → Sprite | null   (pooled material)
+ *   smokeSprite(scale, opacity) → Sprite | null
+ *   releaseMaterial(material) → boolean          (true: pooled material taken back)
+ * @type {object|null}
+ */
+let effectsBackend = null;
+
+/** Installs (or with null removes) the effects backend of the v7 look. */
+export function setEffectsBackend(backend) {
+    effectsBackend = backend ?? null;
 }
 
-export function resetFrameAllocations() {
-    const value = frameAllocations;
-    frameAllocations = 0;
-    return value;
-}
-
-export function getFrameAllocations() {
-    return frameAllocations;
+/** The installed effects backend (null = legacy effects). */
+export function getEffectsBackend() {
+    return effectsBackend;
 }
 
 export function initializeVisuals(renderer, quality) {
@@ -78,11 +91,7 @@ export function disposeObject3D(object) {
         const materials = Array.isArray(child.material) ? child.material : [child.material];
         materials.filter(Boolean).forEach((material) => {
             if (material.userData?.sharedVisual) return;
-            Object.values(material).forEach((value) => {
-                if (value?.isTexture && value.userData?.visualInstance) {
-                    visualContext?.textures.release(value);
-                }
-            });
+            if (material.userData?.fxPool && effectsBackend?.releaseMaterial(material)) return;
             material.dispose();
         });
     });
@@ -90,6 +99,11 @@ export function disposeObject3D(object) {
 }
 
 export function createGlowSprite(color, scale = 1, opacity = 1) {
+    const pooled = effectsBackend?.glowSprite(color, scale, opacity);
+    if (pooled) {
+        pooled.userData.transientMaterial = true;
+        return pooled;
+    }
     const material = new THREE.SpriteMaterial({
         map: getVisuals().textures.getRadialSprite("glow"),
         color,
@@ -107,6 +121,8 @@ export function createGlowSprite(color, scale = 1, opacity = 1) {
 }
 
 export function createSmokeSprite(scale = 1, opacity = 0.45) {
+    const pooled = effectsBackend?.smokeSprite(scale, opacity);
+    if (pooled) return pooled;
     const material = new THREE.SpriteMaterial({
         map: getVisuals().textures.getRadialSprite("smoke"),
         color: 0x89979d,
@@ -158,6 +174,8 @@ function releaseParticlePoints(entry) {
 }
 
 export function createParticleBurst(scene, options) {
+    const handle = effectsBackend?.burst(scene, options);
+    if (handle) return handle;
     const {
         position,
         color = 0xffffff,
@@ -221,6 +239,8 @@ export function createParticleBurst(scene, options) {
 }
 
 export function createShockwave(scene, position, color = 0xff8a38) {
+    const handle = effectsBackend?.shockwave(scene, position, color);
+    if (handle) return handle;
     noteAllocation(2);
     const material = new THREE.MeshBasicMaterial({
         color,

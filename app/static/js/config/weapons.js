@@ -1,0 +1,63 @@
+// [INT] Player weapons and elite enemy multipliers.
+export const ELITE_MULTIPLIERS = Object.freeze({
+    hp: 1.35,
+    damage: 1.2,
+    speed: 1.08,
+    score: 1.5,
+});
+
+export const WEAPONS = Object.freeze({
+    pulse: {
+        key: "Digit1",
+        label: "PULZNÍ PUŠKA M41",
+        ammo: Infinity,
+        cooldown: 0.14,
+        damage: 34,
+        projectileSpeed: 42,
+        projectileLife: 1.8,
+        projectileRadius: 0.14,
+        color: 0x55fff1,
+        pellets: 1,
+        spread: 0,
+        soundRadius: 14,
+        // Overheat keeps infinite ammo from being the best answer to everything:
+        // ~12 shots in a row overheat, sustained fire ≈ 180 DPS instead of 243.
+        heatPerShot: 0.085,
+        coolRate: 0.45,
+        overheatLock: 1.6,
+        resumeHeat: 0.35,
+    },
+    shotgun: {
+        key: "Digit2",
+        label: "BROKOVNICE SG-12",
+        ammo: 18,
+        ammoPickup: 10,
+        cooldown: 0.72,
+        damage: 26,
+        projectileSpeed: 36,
+        projectileLife: 0.7,
+        projectileRadius: 0.11,
+        color: 0xffc65a,
+        pellets: 8,
+        spread: 0.1,
+        soundRadius: 28,
+    },
+    flamethrower: {
+        key: "Digit3",
+        label: "PLAMENOMET FX-3",
+        ammo: 100,
+        ammoPickup: 45,
+        cooldown: 0.075,
+        damage: 6,
+        projectileSpeed: 17,
+        projectileLife: 0.55,
+        projectileRadius: 0.26,
+        color: 0xff6a20,
+        pellets: 2,
+        spread: 0.055,
+        ammoCost: 1,
+        burnDamage: 10,
+        burnDuration: 3,
+        soundRadius: 10,
+    },
+});

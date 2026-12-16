@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import stat
 from datetime import datetime, timezone
 from pathlib import Path
@@ -25,7 +26,7 @@ from app.main import (
 from app.models import Score
 from app.security import _b64encode, _signature, load_run_secret, sign_run_token, verify_run_token
 
-from conftest import FROZEN_NOW
+from conftest import FROZEN_NOW, RUN_AGE_SECONDS
 
 VALID = {"name": "Ripley", "score": 100, "level": 1}
 
@@ -246,11 +247,12 @@ def test_run_id_is_stored(client: TestClient, token):
 
 
 def test_too_fast_run_rejected(post_score, clock):
-    # Sector 3 needs at least 2 * 15 s since the run started.
-    response = post_score({**VALID, "level": 3}, age=29)
+    # Sector 3 needs at least 2 * 30 s since the run started.
+    assert main_module.MIN_SECONDS_PER_SECTOR == 30
+    response = post_score({**VALID, "level": 3}, age=59)
     assert response.status_code == 422
     assert response.json() == {"detail": IMPLAUSIBLE_MESSAGE}
-    assert post_score({**VALID, "level": 3}, age=30).status_code == 201
+    assert post_score({**VALID, "level": 3}, age=60).status_code == 201
     assert post_score({**VALID, "level": 1}, age=0).status_code == 201
 
 
@@ -259,20 +261,76 @@ def test_min_seconds_per_sector_zero_disables_pace_check(post_score, clock, monk
     assert post_score({**VALID, "level": 9}, age=0).status_code == 201
 
 
-def test_score_ceiling_per_sector(post_score, monkeypatch: pytest.MonkeyPatch):
+def test_score_ceiling_by_reached_sector(post_score, monkeypatch: pytest.MonkeyPatch):
+    """SEC-1: the cumulative table of score-ceiling.js, not 17 000 x reached sector."""
     monkeypatch.setattr(main_module, "SCORE_MAX", 1_000_000)
-    per_sector = main_module.SCORE_PER_SECTOR_MAX
+    table = main_module.SCORE_CEILING_BY_LEVEL
     bonus = main_module.VICTORY_BONUS_MAX
-    assert per_sector == 14_000 and bonus == 2_000
-    assert post_score({**VALID, "score": per_sector}).status_code == 201
-    response = post_score({**VALID, "score": per_sector + 1})
+    assert table == (4_000, 10_000, 16_000, 22_000, 30_000, 39_000, 50_000, 62_000, 78_000)
+    assert bonus == 2_000
+    # The honest sector-1 maximum (3 969 with the 1.5x margin) passes, the old flat 17 000 not.
+    assert post_score({**VALID, "score": 3_969}).status_code == 201
+    assert post_score({**VALID, "score": table[0]}).status_code == 201
+    for score in (table[0] + 1, 17_000):
+        response = post_score({**VALID, "score": score})
+        assert response.status_code == 422
+        assert response.json() == {"detail": IMPLAUSIBLE_MESSAGE}
+    assert post_score({**VALID, "level": 5, "score": table[4]}).status_code == 201
+    assert post_score({**VALID, "level": 5, "score": table[4] + 1}).status_code == 422
+    assert post_score({**VALID, "level": 9, "score": table[8] + 1}).status_code == 422
+    winner = {**VALID, "level": 9, "victory": True}
+    assert post_score({**winner, "score": table[8] + bonus}).status_code == 201
+    assert post_score({**winner, "score": table[8] + bonus + 1}).status_code == 422
+
+
+def test_score_ceiling_scale_multiplies_the_table(post_score, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(main_module, "SCORE_MAX", 1_000_000)
+    monkeypatch.setattr(main_module, "SCORE_CEILING_SCALE", 1.5)
+    assert main_module.score_ceiling(1, False) == 6_000
+    assert main_module.score_ceiling(9, True) == 117_000 + 2_000
+    assert post_score({**VALID, "score": 6_000}).status_code == 201
+    assert post_score({**VALID, "score": 6_001}).status_code == 422
+
+
+@pytest.mark.parametrize("raw", ["0", "-1", "abc", "nan", "inf"])
+def test_score_ceiling_scale_rejects_invalid_values(monkeypatch: pytest.MonkeyPatch, raw: str):
+    monkeypatch.setenv("SCORE_CEILING_SCALE", raw)
+    assert main_module._env_float("SCORE_CEILING_SCALE", 1.0) == 1.0
+
+
+def test_early_sector_one_score_needs_minimum_run_time(post_score, clock):
+    threshold = main_module.EARLY_SCORE_THRESHOLD
+    assert threshold == 500
+    # Up to the threshold a fresh token is fine (a quick death in sector 1).
+    assert post_score({**VALID, "score": threshold}, age=0).status_code == 201
+    response = post_score({**VALID, "score": threshold + 1}, age=29)
     assert response.status_code == 422
     assert response.json() == {"detail": IMPLAUSIBLE_MESSAGE}
-    assert post_score({**VALID, "level": 5, "score": per_sector * 5}).status_code == 201
-    assert post_score({**VALID, "level": 9, "score": per_sector * 9 + 1}).status_code == 422
-    winner = {**VALID, "level": 9, "victory": True}
-    assert post_score({**winner, "score": per_sector * 9 + bonus}).status_code == 201
-    assert post_score({**winner, "score": per_sector * 9 + bonus + 1}).status_code == 422
+    assert post_score({**VALID, "score": threshold + 1}, age=30).status_code == 201
+
+
+def test_limits_match_frontend():
+    """The backend defaults equal the frontend mirror computed from the game config (05 §8.3)."""
+    source = (Path(__file__).resolve().parents[1] / "app/static/js/config/limits.js").read_text(encoding="utf-8")
+
+    def frontend(key: str) -> int:
+        match = re.search(rf"\b{key}:\s*([\d_]+)", source)
+        assert match, f"{key} missing in config/limits.js"
+        return int(match.group(1).replace("_", ""))
+
+    table = re.search(r"\bscoreCeilingByLevel:\s*Object\.freeze\(\[([^\]]*)\]\)", source)
+    assert table, "scoreCeilingByLevel missing in config/limits.js"
+    frontend_table = tuple(int(item.strip().replace("_", "")) for item in table.group(1).split(",") if item.strip())
+
+    # conftest removes the env overrides, so these are the defaults of app/main.py.
+    assert main_module.SCORE_CEILING_BY_LEVEL == frontend_table
+    assert len(main_module.SCORE_CEILING_BY_LEVEL) == main_module.LEVEL_COUNT
+    assert main_module.SCORE_CEILING_SCALE == 1.0
+    assert main_module.VICTORY_BONUS_MAX == frontend("victoryBonusMax")
+    assert main_module.MIN_SECONDS_PER_SECTOR == frontend("minSecondsPerSector")
+    assert main_module.EARLY_SCORE_THRESHOLD == frontend("earlyScoreThreshold")
+    # A full 9-sector run of the default test token age passes the pace check.
+    assert main_module.MIN_SECONDS_PER_SECTOR * (main_module.LEVEL_COUNT - 1) < RUN_AGE_SECONDS
 
 
 def test_score_max_still_enforced(post_score):

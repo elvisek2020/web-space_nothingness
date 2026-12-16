@@ -369,13 +369,16 @@ body.game-active .app-header {
     text-shadow: 0 1px 3px #000;
 }
 
+/* Quiet panels (04 §14): transparent, a fine frame, no outer glow. */
 .hud-panel {
     position: absolute;
     padding: 0.65rem 0.85rem;
-    border: 1px solid rgba(32, 227, 210, 0.45);
+    border: 1px solid rgba(140, 255, 230, 0.18);
     border-radius: 4px;
-    background: linear-gradient(135deg, rgba(3, 13, 20, 0.78), rgba(3, 20, 25, 0.58));
-    box-shadow: inset 0 0 14px rgba(32, 227, 210, 0.08);
+    background: rgba(4, 10, 12, 0.42);
+    font-size: 0.82rem;
+    letter-spacing: 0.06em;
+    text-shadow: 0 0 4px rgba(120, 255, 220, 0.25);
 }
 
 /* Left HUD column: status + optional O₂ stack instead of fixed offsets (no overlap). */
@@ -394,6 +397,19 @@ body.game-active .app-header {
 
 .hud-top-left {
     min-width: 230px;
+}
+
+/* Current sector objective of the v7 world (02 §16 #3). */
+.hud-objective {
+    max-width: 320px;
+    color: var(--color-primary);
+    font-size: 0.82rem;
+    letter-spacing: 0.04em;
+}
+
+.hud-objective strong {
+    color: #f3f7ff;
+    font-weight: 600;
 }
 
 .hud-top-right {
@@ -415,27 +431,40 @@ body.game-active .app-header {
 
 .health-track {
     width: 210px;
-    height: 11px;
+    height: 9px;
     overflow: hidden;
-    border: 1px solid #407473;
-    background: #030709;
+    border: 1px solid rgba(140, 255, 230, 0.22);
+    background: rgba(3, 7, 9, 0.7);
 }
 
+/* Segmented health bar (04 §14): dark gaps every 10.5 px over the colour hud.js sets. */
 #health-bar {
     width: 100%;
     height: 100%;
-    background: #43ff81;
-    box-shadow: 0 0 8px currentColor;
+    background-color: #43ff81;
+    background-image: repeating-linear-gradient(
+        90deg,
+        transparent 0 8.5px,
+        rgba(3, 7, 9, 0.88) 8.5px 10.5px
+    );
     transition: width 0.18s ease, background-color 0.18s ease;
 }
 
+/* Motion sensor (GAME-4): a transparent layer exactly over the corner minimap (position and
+   size shared with .hud-minimap in hud-minimap.css); the minimap draws the range circle and
+   the player arrow. The 2 px transparent border matches the minimap's frame, so the dots
+   (whole px from hud.js) share the canvas' content box and centre. */
 #radar {
     position: absolute;
-    left: 1rem;
-    bottom: 1rem;
-    width: 150px;
-    height: 150px;
-    border: 2px solid rgba(32, 227, 210, 0.75);
+    overflow: hidden;
+    border: 2px solid transparent;
+    border-radius: 12px;
+    pointer-events: none;
+}
+
+/* Without a minimap (hud.js setSensorView(null)): the old disc, still north up. */
+#radar.radar-standalone {
+    border-color: rgba(32, 227, 210, 0.75);
     border-radius: 50%;
     background:
         linear-gradient(90deg, transparent 49.5%, rgba(32, 227, 210, 0.2) 50%, transparent 50.5%),
@@ -444,7 +473,7 @@ body.game-active .app-header {
     box-shadow: inset 0 0 24px rgba(32, 227, 210, 0.2), 0 0 10px rgba(32, 227, 210, 0.25);
 }
 
-#radar::after {
+#radar.radar-standalone::after {
     content: "";
     position: absolute;
     inset: 50% auto auto 50%;
@@ -490,67 +519,126 @@ body.game-active .app-header {
     background: currentColor;
 }
 
+/* A contact that stands still (speed ≤ 0.3 m/s): dimmed; moving ones at full strength. */
+.radar-still {
+    opacity: 0.45;
+    box-shadow: none;
+}
+
+/* Thin 1 px crosshair with a gap (04 §14); --spread is the half gap (hud.js may set it
+   through style.setProperty for weapon spread, CSSOM passes the CSP). */
 #crosshair {
+    --spread: 4px;
+    --crosshair: rgba(214, 255, 248, 0.92);
     position: absolute;
     top: 50%;
     left: 50%;
-    width: 22px;
-    height: 22px;
+    width: 26px;
+    height: 26px;
     transform: translate(-50%, -50%);
+    filter: drop-shadow(0 0 1px rgba(0, 0, 0, 0.9));
 }
 
 #crosshair::before,
 #crosshair::after {
     content: "";
     position: absolute;
-    background: rgba(159, 255, 246, 0.85);
-    box-shadow: 0 0 5px rgba(32, 227, 210, 0.8);
 }
 
 #crosshair::before {
-    top: 10px;
+    top: calc(50% - 0.5px);
     left: 0;
-    width: 22px;
-    height: 2px;
+    width: 100%;
+    height: 1px;
+    background: linear-gradient(
+        90deg,
+        var(--crosshair) 0 calc(50% - var(--spread)),
+        transparent calc(50% - var(--spread)) calc(50% + var(--spread)),
+        var(--crosshair) calc(50% + var(--spread)) 100%
+    );
 }
 
 #crosshair::after {
     top: 0;
-    left: 10px;
-    width: 2px;
-    height: 22px;
+    left: calc(50% - 0.5px);
+    width: 1px;
+    height: 100%;
+    background: linear-gradient(
+        180deg,
+        var(--crosshair) 0 calc(50% - var(--spread)),
+        transparent calc(50% - var(--spread)) calc(50% + var(--spread)),
+        var(--crosshair) calc(50% + var(--spread)) 100%
+    );
 }
 
+/* Round 2 of the realism review: the centre messages are compact captions near the top
+   edge instead of large pulsing neon lines across the middle of the view. */
 #boss-warning,
 #section-message {
     position: absolute;
-    top: 16%;
+    top: 9%;
     left: 50%;
     transform: translateX(-50%);
-    color: #ff4057;
-    font-size: clamp(1.4rem, 4vw, 3rem);
-    font-weight: 900;
-    letter-spacing: 0.15em;
+    padding: 0.3rem 0.9rem;
+    border: 1px solid rgba(255, 64, 87, 0.45);
+    background: rgba(8, 10, 12, 0.55);
+    color: #ff5a6e;
+    font-size: clamp(1rem, 2vw, 1.8rem);
+    font-weight: 800;
+    letter-spacing: 0.12em;
     text-align: center;
-    text-shadow: 0 0 16px currentColor;
-    animation: warning-pulse 0.75s infinite alternate;
+    text-shadow: 0 0 6px rgba(255, 64, 87, 0.45);
     /* left:50% would otherwise cap the shrink-to-fit width at half the screen. */
     width: max-content;
-    max-width: 90vw;
+    max-width: 80vw;
 }
 
 #section-message {
-    top: 24%;
+    top: 16%;
+    border-color: rgba(57, 255, 200, 0.3);
     color: var(--color-primary);
-    font-size: clamp(1rem, 2.5vw, 1.65rem);
+    font-size: clamp(0.8rem, 1.3vw, 1.1rem);
+    font-weight: 700;
+    letter-spacing: 0.1em;
+    text-shadow: 0 0 5px rgba(57, 255, 200, 0.35);
+}
+
+/* Station map open (GAME-6): the left column, the centre messages and the motion sensor
+   would lie over the map; the map itself shows the objective and the explored share. */
+#hud.map-open .hud-left-stack,
+#hud.map-open #section-message,
+#hud.map-open #radar {
+    display: none;
+}
+
+/* "VETŘELCI" while the sector is being cleared (UI-1): the number is the objective. */
+.hud-remaining.is-hunt {
+    color: #ffd23f;
+    font-weight: 700;
+}
+
+.hud-remaining.is-hunt span {
+    color: #fff;
 }
 
 #damage-vignette,
-#heal-flash {
+#heal-flash,
+#alert-flash {
     position: absolute;
     inset: 0;
     opacity: 0;
     transition: opacity 0.25s ease;
+    pointer-events: none;
+}
+
+/* Dimmer flash (enemy:flash, 03 §17 #4): white glare; hud.js sets the peak opacity. */
+#alert-flash {
+    background: radial-gradient(circle at 50% 45%, rgba(255, 255, 255, 0.95), rgba(225, 240, 255, 0.55) 70%);
+    transition: opacity 0.6s ease-out;
+}
+
+#alert-flash.flash {
+    transition: none;
 }
 
 #damage-vignette {
@@ -564,6 +652,14 @@ body.game-active .app-header {
 #damage-vignette.flash,
 #heal-flash.flash {
     opacity: 1;
+}
+
+/* The post chain (render/post-chain-v7.js adds body.post-fx) draws the hit tint, heal glow
+   and low-health desaturation in its final pass, so the CSS overlays give way (04 §9.3,
+   R-INT6). Without a composer (low, lean tests) they stay. */
+body.post-fx #damage-vignette,
+body.post-fx #heal-flash {
+    display: none;
 }
 
 .mobile-warning {
@@ -616,7 +712,7 @@ body.game-active .app-header {
 
 .hud-oxygen {
     min-width: 230px;
-    border-color: rgba(70, 174, 255, 0.8);
+    border-color: rgba(70, 174, 255, 0.6);
 }
 
 .oxygen-track {
@@ -840,6 +936,19 @@ body.self-destruct-active #hud {
     text-align: center;
 }
 
+/* Failed start (CORR-4): core's Czech sentence, hidden again by the next start. */
+.menu-error {
+    margin: 0.75rem 0 0;
+    padding: 0.55rem 0.75rem;
+    border: 1px solid rgba(255, 64, 87, 0.7);
+    border-radius: 4px;
+    background: rgba(65, 0, 8, 0.55);
+    color: #ffc2ca;
+    font-size: 0.88rem;
+    line-height: 1.4;
+    text-align: left;
+}
+
 .board-tabs {
     display: flex;
     gap: 0.35rem;
@@ -937,7 +1046,7 @@ body.self-destruct-active #hud {
 
 .hud-combo {
     color: #ffd34b;
-    border-color: rgba(255, 211, 75, 0.7);
+    border-color: rgba(255, 211, 75, 0.55);
     font-weight: 800;
     letter-spacing: 0.08em;
 }
@@ -1071,7 +1180,9 @@ body.self-destruct-active #hud {
 }
 
 #section-message.message-warning {
+    border-color: rgba(255, 173, 50, 0.4);
     color: #ffad32;
+    text-shadow: 0 0 5px rgba(255, 173, 50, 0.35);
 }
 
 /* Low HP: persistent pulsing vignette (heartbeat sound in JS). */

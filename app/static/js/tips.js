@@ -3,7 +3,8 @@
 export const TIPS_KEY = "orion_tips_seen";
 
 export const TIPS = Object.freeze({
-    radar: "Radar: červená = vetřelec, blikající = na stropě, kroužek = boss, kosočtverec = předmět, čtverec = přeživší.",
+    // C7: the motion sensor is a layer of the corner minimap (world-ui), enemies only.
+    radar: "Senzor pohybu na mapě okolí: červená tečka = vetřelec, blikající = na stropě, kroužek = boss.",
     pickup: "Předměty sebereš tím, že přes ně projdeš.",
     weapon: "Zbraně přepínáš klávesami 1 / 2 / 3 nebo kolečkem myši.",
     overheat: "Pulzní puška se přehřála. Chvíli nestřílej, nebo přepni na jinou zbraň.",

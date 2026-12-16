@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { FIXED_TEST_SEED } from "../../app/static/js/config.js";
-import { seededRandom } from "../../app/static/js/levels.js";
+import { seededRandom } from "../../app/static/js/core/rng.js";
 
 describe("random spawn placement", () => {
     it("uses deterministic seeded random for test mode seed", () => {

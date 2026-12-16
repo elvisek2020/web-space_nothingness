@@ -1,6 +1,71 @@
 # Changelog
 
-## Nevydáno
+## v7 — 2026-12-16 · generovaná stanice, minimapa, nová AI a realistický vzhled
+
+### ✨ Novinky ve hře
+- **Generovaná stanice**: každý sektor je stanice z místností, chodeb, křižovatek a údržbových šachet (3 400–6 200 m², 12–48 místností; sektor 1 má 2,5× plochu dřívějšího). Klasický běh má pokaždé jinou stanici, denní mise stejnou pro všechny. Osmiúhelníkový prstenec zmizel.
+- **Cíle sektoru**: terminál (`E`, +150 bodů) odemkne arénu a stáhne plán sektoru, vstup do arény přivolá bosse a zamkne dveře, pak dočištění; v sektoru 9 útěk. Řádek „CÍL …“ v HUD a směrové tabule na křižovatkách.
+- **Minimapa** v rohu se **senzorem pohybu** (vetřelci do 34 m, sever nahoře) a **mapa stanice** na `N`; +100 bodů za prozkoumání aspoň 90 % sektoru. Samostatný kruhový radar zmizel, předměty a přeživší ukazuje jen mapa.
+- **Baterka** na `Q`, automatické dveře a poklopy, zamčené dveře arény.
+- **Noví nepřátelé**: Mrchožrouti (roj), Vřeštidlo (poplach), Beran (nájezd s odhozem), Kabelovec (šachty) a Zhasínač (zhasíná světla, oslňuje). Nová bossová setkání Alfa smečka (tři Alfa plazivci), Dvojice Štítonošů a Strážce reaktoru (Zmutovaný plivač s lovci). Přepracovaní bossové: Pretorián je teď Štítonoš a Královna je Královna roje.
+- **Nová AI**: hlídky a toulání před odhalením hráče, sluch přes místnosti a dveře, smečky s obchvatem a útoky na střídačku, prohledávání, cesty šachtami, režim lovu na poslední nepřátele, panika při hoření.
+- Procedurální modely nepřátel s kostrou a krokováním nohou, mrtvoly; nové modely zbraní v pohledu hráče.
+- Pickupy mají skutečnou velikost (lékárnička, krabice munice, kyslíková láhev) bez záře a vlastního světla; přeživší jsou postavy v pracovním obleku s reflexními pruhy.
+- Řádek HUD „VETŘELCI n“ místo nejasného „CÍLE n“; při dočišťování sektoru míří cíl na nejbližšího vetřelce a poslední tři jsou vidět na mapě.
+- Nastavení: otřesy kamery, pohupování při chůzi a filmové zrno.
+
+### 🎨 Vzhled a zvuk
+- PBR materiály z procedurálních textur generovaných ve Web Workerech, svítidla podle témat sektorů, pečené odražené světlo, okolní zastínění GTAO, bloom jen na svítidlech a záblescích, tone mapping AgX, barevné ladění a zrno.
+- Vetřelci jsou tmavý, vlhce lesklý chitin s reliéfem a jen bodovou bioluminiscencí (oči, žlázy); barva typu zůstává jako slabý nádech.
+- Bílý bod a druhá teplota svítidel podle sektoru, paleta stěn podle typu místnosti, kontaktní stíny pod rekvizitami a tvory, lakované bedny, kontejnery, serverové racky, raketoplán, rostliny z listů a obrazovky s obsahem.
+- Střelba: tenké svítící stopy z ústí zbraně, hvězda záblesku, souvislý proud plamenometu, dvoufázový výbuch sudu s vrakem; baterka s horkou skvrnou a širokým rozptylem, která se zblízka nepřepaluje.
+- Vybavení stěn (potrubí, kabely, skříně, štítky), hvězdy a planeta za okny, nové efekty (částice, obtisky, kouř, jiskry) bez vlastních světel.
+- HUD v7 (segmentovaný ukazatel zdraví, tenký kříž, tlumené panely), „POPLACH V SEKTORU“.
+- Atmosférický zvuk: dozvuk podle typu místnosti, ventilace, hlasy nepřátel.
+
+### ⚡ Výkon
+- Pevná sada světel a předehřátí shaderů při načítání: první výstřel, výbuch ani nový nepřítel už nezasekne hru (dřív 0,3–2 s při každé nové události).
+- Kreslí se jen viditelné místnosti; adaptivní rozlišení, výchozí kvalita podle GPU, nízká kvalita bez post-processingu. Strop snímků se řídí displejem: do 100 Hz se kreslí každý snímek, 120 Hz → 60 fps, 144 Hz → 72 fps.
+- Ztráta grafického kontextu hru pozastaví; po obnově se shadery a textury připraví znovu a hra pokračuje bez záškubů.
+- Renderer a shadery se připravují už po přihlášení v menu.
+
+### 🔒 Server
+- Limity věrohodnosti skóre přepočítané z konfigurace hry (`app/static/js/score-ceiling.js`): místo plochého stropu `SCORE_PER_SECTOR_MAX` × sektor platí **kumulativní strop podle dosaženého sektoru** (4 000 v sektoru 1 až 78 000 v sektoru 9; dřív stačil čerstvý token na 17 000 bodů v sektoru 1), `MIN_SECONDS_PER_SECTOR` 15 → **30**, `VICTORY_BONUS_MAX` zůstává 2 000. Skóre nad 500 bodů v sektoru 1 server přijme až 30 s po startu běhu. Nová proměnná `SCORE_CEILING_SCALE` (výchozí 1.0) tabulku násobí. Vitest a pytest hlídají shodu frontendu, backendu a balancu.
+- Server odmítne běh bez bodů (`422`, „Bez bodů se záznam do žebříčku neukládá.“); dřív to hlídal jen klient a přímý požadavek uložil nulu.
+
+### 🐛 Opravy
+- Radar zrcadlil směry nepřátel, když se hráč nedíval podél osy stanice.
+- Vítr přechodové komory fouká k vnějšímu poklopu.
+- Střela se už nezastaví o nízkou rekvizitu, nad kterou letí (lavice, konzole); zavřené dveře ji zastaví.
+- Věžičku nejde postavit za zeď ani mimo stanici a nestřílí přes zdi; věžička i přeživší se natáčejí čelem.
+- Výbuch sudu a přechodová komora nezasahují nepřátele ani hráče za zdí.
+- „Hrát znovu“ během ukládání skóre už nezahodí skóre dalšího běhu ani neukáže cizí „uloženo“.
+- Start bez WebGL, s nedostupným serverem nebo s chybou stavby sektoru ukáže českou hlášku místo mrtvé obrazovky; chyba jednoho herního systému nezastaví vykreslování.
+
+### 🛠️ Vývoj
+- `main.js` rozdělený do modulů (`game/`, `ui/`, `world/`, `ai/`, `render/`, `visuals/`, `core/`), jedna herní smyčka pro hru i testy, `config.js` rozdělený do `config/*.js`.
+- Testovací API rozdělené na pět částí (100 metod), E2E rozdělené do šesti souborů (78 testů) s během na vlastním portu (`PW_PORT`), nové výkonové testy (shadery po prewarmu, stálý počet světel, rozpočty draw callů a textur) a 93 souborů unit testů (1 616 testů); pytest 207 testů.
+- `?test=1&render=full` kreslí produkční obsah (textury z workerů, pečené světlo, vybavení stěn), takže výkonové brány a `scripts/perf-probe.mjs` měří to, co vidí hráč; prostý `?test=1` zůstává štíhlý profil pro logiku.
+- Smazaný starý kód: oktagon, starý navigační graf a vnímání, starý pool světel, osvětlení a post-processing, URL parametr `?flags=`.
+- Addony Three.js r185: přibyly GTAO, SMAA, FXAA, RoundedBoxGeometry a BufferGeometryUtils, ubyly SSAOPass a RoomEnvironment.
+
+### 🔍 Revize před vydáním
+Nezávislá revize přestavby potvrdila 44 nálezů (2 kritické, 15 závažných, 27 drobných). Kritické a závažné jsou opravené všechny, z drobných zůstávají tři otevřené (viz konec oddílu):
+- **Výkon**: na displejích 90–165 Hz hra kreslila jen každý druhý snímek (45–50 fps) a kvůli tomu si sama snížila rozlišení na minimum; teď drží rytmus displeje a měřítko 1,0. Přechodová komora po načtení sektoru kompilovala shader při každém použití. Paměť GPU na vysoké kvalitě klesla z ≈ 300 na ≈ 230 MB a kopie textur v paměti prohlížeče ze 119 na 2 MB.
+- **Vzhled**: bloom dělal přes celý obraz mléčný závoj (sépiový opar v sektoru 1), falešné světelné kužely plnily místnosti mlhou, vetřelci vypadali jako barevné plastové hračky, zbraň zabírala třetinu obrazu, baterka přepalovala stěny do bíla, arény bossů byly téměř černé (průměrný jas 0–5 z 255, teď 20–58), výbuchy kreslily oranžové obdélníky, lékárničky byly svítící bedny a rostliny, obrazovky a kryokomory svítící kvádry.
+- **Hra**: střely prolétaly zavřenými dveřmi a zastavovaly se o nízké rekvizity; věžička šla položit za zeď a střílela přes zdi; sud a komora zasahovaly přes zdi; režim lovu nepřivedl nepřátele ze zálohy ani stropní lovce, takže dočištění sektoru se mohlo zaseknout; výstřel z pulzní pušky byl slyšet jen asi 22 m, teď 23–28 m po chodbách.
+- **Svět a HUD**: štěrbina ve skořepině stanice v sektoru 6, kterou byly vidět hvězdy (generátor ji teď odmítá a testy hlídají celou skořepinu); radar a minimapa vedle sebe s opačnou orientací; mapu stanice zakrýval levý panel HUD; minimapa se v malém okně překrývala s panely.
+- **Spolehlivost**: „Hrát znovu“ během ukládání skóre; start bez WebGL nebo s nedostupným serverem; ztráta grafického kontextu (hra běžela naslepo, po obnově kompilovala shadery za běhu a mapa prostředí zůstala černá); pečení světla bez časového limitu mohlo nechat načítání viset.
+- **Server a testy**: nulové skóre a příliš volný strop skóre (viz Server); pravidla zdrojového kódu byla pro čtyři soubory slepá a bezpečnostní základ CSP nehlídal v JavaScriptu žádný test.
+
+Otevřené drobné nálezy: alokace v boji (měřeno profilerem ≈ 6–7 MB/s při 100 fps, z toho ≈ 3–5 MB/s uvnitř Three.js; cíl 1 MB/s splněný není, záškuby to nepůsobí), maximum draw callů v nejhorších pohledech náhodných stanic sektoru 9 (95. percentil je v rozpočtu) a odkazy v komentářích na interní návrhové dokumenty.
+
+### ⚠️ Změny, které vyžadují zásah
+- Proměnnou `SCORE_PER_SECTOR_MAX` server už nečte (při startu to jen zapíše do logu); z `.env` a z vlastního `docker-compose.yml` ji smaž. Strop skóre je tabulka v `app/main.py`, uvolnit ji jde přes `SCORE_CEILING_SCALE`.
+- Kdo má v `.env` napsané `MIN_SECONDS_PER_SECTOR=15` (dřívější `.env.example`), měl by hodnotu změnit na `30` nebo řádek smazat; 15 s je pro stanici v7 zbytečně volné.
+- Denní mise má pro stejný den jinou stanici než v6 (nový generátor), denní žebříček dne nasazení proto může míchat výsledky z obou.
+
+### Ostatní
 
 - README: sekce nasazení podle skutečného produkčního serveru (adresář, kontejner, `proxy_network` bez portu, postup update s návratem).
 

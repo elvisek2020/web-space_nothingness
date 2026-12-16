@@ -3,11 +3,13 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="Vetřelčí stanice – low-poly 3D FPS na palubě ORION-9.">
+  <meta name="description" content="Vetřelčí stanice – 3D FPS v prohlížeči na palubě ORION-9.">
   <meta name="htmx-config" content='{"includeIndicatorStyles":false,"allowEval":false,"allowScriptTags":false,"timeout":8000}'>
   <title>{{ app_name }}</title>
   <link rel="stylesheet" href="{{ url_for('static', path='css/app.css') }}?v={{ app_version }}">
   <link rel="stylesheet" href="{{ url_for('static', path='css/game.css') }}?v={{ app_version }}">
+  <link rel="stylesheet" href="{{ url_for('static', path='css/hud-minimap.css') }}?v={{ app_version }}">
+  <link rel="stylesheet" href="{{ url_for('static', path='css/hud-fx.css') }}?v={{ app_version }}">
   <script src="{{ url_for('static', path='libs/htmx.min.js') }}?v={{ app_version }}" defer></script>
   <script type="importmap" nonce="{{ request.state.csp_nonce }}">
     {
@@ -53,12 +55,14 @@
               <li><kbd>Myš</kbd> – rozhlížení · <kbd>Levé tlačítko</kbd> – palba</li>
               <li><kbd data-binding="weapons">1 / 2 / 3</kbd> nebo kolečko – zbraně</li>
               <li><kbd data-binding="interact">E</kbd> – interakce · <kbd data-binding="turret">T</kbd> – věžička</li>
+              <li><kbd data-binding="flashlight">Q</kbd> – baterka · <kbd data-binding="map">N</kbd> – mapa stanice</li>
               <li><kbd data-binding="mute">M</kbd> – zvuk · <kbd data-binding="fullscreen">F</kbd> – celá obrazovka · <kbd>Esc</kbd> – pauza</li>
             </ul>
             <button id="start-btn" class="btn btn-primary btn-large" type="button" data-autofocus>Vstoupit na stanici</button>
             <button id="daily-btn" class="btn btn-outline btn-large" type="button"
                     aria-describedby="daily-note">Denní mise</button>
             <p id="daily-note" class="daily-note">Stejná stanice pro všechny posádky · vlastní denní žebříček</p>
+            <p id="start-error" class="menu-error hidden" role="alert"></p>
             <div class="button-row">
               <button id="settings-btn" class="btn btn-outline" type="button">Nastavení a ovládání</button>
               <button class="btn btn-outline" type="button" data-fullscreen-toggle>Celá obrazovka</button>
@@ -105,9 +109,10 @@
             <div class="health-label"><span>INTEGRITA</span><strong id="health-value">100 %</strong></div>
             <div class="health-track"><div id="health-bar"></div></div>
             <div>SEKTOR <span id="level-value">1/9</span></div>
-            <div>CÍLE <span id="remaining-value">0</span></div>
-            <div>PŘEŽIVŠÍ <span id="survivors-value">0/0</span></div>
+            <div id="remaining-row" class="hud-remaining" role="group" aria-label="Zbývající vetřelci">VETŘELCI <span id="remaining-value">0</span></div>
+            <div id="survivors-row">PŘEŽIVŠÍ <span id="survivors-value">0/0</span></div>
           </div>
+          <div id="objective-panel" class="hud-panel hud-objective hidden" role="status" aria-live="polite">CÍL <strong id="objective-value"></strong></div>
           <div id="oxygen-panel" class="hud-panel hud-oxygen hidden">
             <div class="health-label"><span>O₂</span><strong id="oxygen-value">20.0 s</strong></div>
             <div class="oxygen-track"><div id="oxygen-bar"></div></div>
@@ -118,6 +123,7 @@
           <div id="combo-panel" class="hud-panel hud-combo hidden">KOMBO <strong id="combo-value"></strong></div>
         </div>
         <div class="hud-right-stack">
+          <div id="flashlight-indicator" class="hud-panel hud-flashlight hidden">BATERKA <strong id="flashlight-value">VYP</strong></div>
           <div id="turret-panel" class="hud-panel hud-turret hidden">
             VĚŽIČKA <strong id="turret-value">30 s</strong>
           </div>
@@ -132,14 +138,17 @@
         </div>
         <div id="context-hint" class="hidden"></div>
         <pre id="render-stats" class="hidden" aria-hidden="true"></pre>
+        <canvas id="minimap" class="hud-minimap hidden" width="220" height="220" role="img" aria-label="Mapa okolí"></canvas>
         <div id="radar" role="img" aria-label="Radar pohybu"></div>
         <div id="crosshair"><span class="hit-marker"></span></div>
         <div id="damage-indicator" class="hidden" aria-hidden="true"></div>
         <div id="tip-panel" class="hidden" role="status"></div>
         <div id="boss-warning" class="hidden"></div>
+        <section id="map-overlay" class="map-overlay hidden" aria-label="Mapa stanice"><canvas id="map-overlay-canvas" width="1024" height="1024"></canvas><ul id="map-legend" class="map-legend"></ul></section>
         <div id="section-message" class="hidden"></div>
         <div id="damage-vignette"></div>
         <div id="heal-flash"></div>
+        <div id="alert-flash" aria-hidden="true"></div>
       </div>
     </section>
 
@@ -250,6 +259,14 @@
             <input id="volume-slider" type="range" min="0" max="1" step="0.05" value="0.8" data-setting="volume">
             <label class="checkbox-row" for="invert-y">
               <input id="invert-y" type="checkbox" data-setting="invertY"> Invertovat osu Y
+            </label>
+            <label for="camera-shake-slider">Otřesy kamery <span data-setting-value="cameraShake">100 %</span></label>
+            <input id="camera-shake-slider" type="range" min="0" max="1" step="0.05" value="1" data-setting="cameraShake">
+            <label class="checkbox-row" for="head-bob">
+              <input id="head-bob" type="checkbox" data-setting="headBob" checked> Pohupování při chůzi
+            </label>
+            <label class="checkbox-row" for="film-grain">
+              <input id="film-grain" type="checkbox" data-setting="filmGrain" checked> Filmové zrno
             </label>
             <button id="reset-tips-btn" class="btn btn-outline" type="button">Znovu zobrazovat nápovědy</button>
           </div>

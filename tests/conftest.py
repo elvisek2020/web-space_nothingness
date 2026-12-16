@@ -23,6 +23,7 @@ for _name in (
     "RUN_TOKEN_SECRET",
     "MIN_SECONDS_PER_SECTOR",
     "SCORE_PER_SECTOR_MAX",
+    "SCORE_CEILING_SCALE",
     "VICTORY_BONUS_MAX",
 ):
     os.environ.pop(_name, None)

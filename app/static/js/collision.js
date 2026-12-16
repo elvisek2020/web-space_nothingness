@@ -135,18 +135,7 @@ export function moveWithSubsteps(
     return result;
 }
 
-/** World → segment local (inverse of Three.js Ry(yaw) around transform origin). */
-export function worldToLocal(wx, wz, transform) {
-    const dx = wx - transform.x;
-    const dz = wz - transform.z;
-    const cos = Math.cos(transform.yaw);
-    const sin = Math.sin(transform.yaw);
-    return {
-        x: dx * cos - dz * sin,
-        z: dx * sin + dz * cos,
-    };
-}
-
+/** Segment-local → world point of an oriented box (Three.js Ry(yaw) around the transform origin). */
 export function localToWorld(lx, lz, transform) {
     const cos = Math.cos(transform.yaw);
     const sin = Math.sin(transform.yaw);
@@ -156,63 +145,131 @@ export function localToWorld(lx, lz, transform) {
     };
 }
 
-function isInsideLocalAabbs(lx, lz, radius, localColliders) {
-    return localColliders.some((box) => circleIntersectsAabb(lx, lz, radius, box));
+// --- Static spatial grid (v7 WorldCollision, 02 §13) ---------------------------
+// Built once per sector over the static colliders: a uniform grid of `cell` m
+// buckets stored as CSR (`starts` / `items` Int32Arrays of collider indexes).
+// Queries are allocation-free: results go into a caller-owned array and
+// duplicates (a collider in several buckets) are skipped with a stamp array.
+
+/** Default bucket size of the static collision grid (m), 05 §4.2. */
+export const STATIC_GRID_CELL = 6;
+
+/**
+ * Uniform bucket grid over collider AABBs (minX/maxX/minZ/maxZ, closed intervals).
+ * @param {Array<{minX: number, maxX: number, minZ: number, maxZ: number}>} colliders
+ * @param {number} [cell] bucket size in metres
+ * @returns {{ cell: number, originX: number, originZ: number, cols: number, rows: number,
+ *             starts: Int32Array, items: Int32Array, colliders: object[], stamp: Uint32Array, mark: number }}
+ */
+export function buildStaticGrid(colliders, cell = STATIC_GRID_CELL) {
+    const list = colliders.slice();
+    let minX = Infinity;
+    let minZ = Infinity;
+    let maxX = -Infinity;
+    let maxZ = -Infinity;
+    for (let index = 0; index < list.length; index += 1) {
+        const box = list[index];
+        if (box.minX < minX) minX = box.minX;
+        if (box.minZ < minZ) minZ = box.minZ;
+        if (box.maxX > maxX) maxX = box.maxX;
+        if (box.maxZ > maxZ) maxZ = box.maxZ;
+    }
+    if (!list.length) {
+        minX = 0;
+        minZ = 0;
+        maxX = 0;
+        maxZ = 0;
+    }
+    const originX = Math.floor(minX / cell) * cell;
+    const originZ = Math.floor(minZ / cell) * cell;
+    const cols = Math.max(1, Math.floor((maxX - originX) / cell) + 1);
+    const rows = Math.max(1, Math.floor((maxZ - originZ) / cell) + 1);
+    const counts = new Int32Array(cols * rows + 1);
+    const span = (box) => [
+        Math.max(0, Math.floor((box.minX - originX) / cell)),
+        Math.min(cols - 1, Math.floor((box.maxX - originX) / cell)),
+        Math.max(0, Math.floor((box.minZ - originZ) / cell)),
+        Math.min(rows - 1, Math.floor((box.maxZ - originZ) / cell)),
+    ];
+    const spans = list.map(span);
+    spans.forEach(([c0, c1, r0, r1]) => {
+        for (let row = r0; row <= r1; row += 1) {
+            for (let col = c0; col <= c1; col += 1) counts[row * cols + col + 1] += 1;
+        }
+    });
+    const starts = new Int32Array(cols * rows + 1);
+    for (let bucket = 0; bucket < cols * rows; bucket += 1) starts[bucket + 1] = starts[bucket] + counts[bucket + 1];
+    const items = new Int32Array(starts[cols * rows]);
+    const fill = starts.slice(0, cols * rows);
+    spans.forEach(([c0, c1, r0, r1], index) => {
+        for (let row = r0; row <= r1; row += 1) {
+            for (let col = c0; col <= c1; col += 1) {
+                const bucket = row * cols + col;
+                items[fill[bucket]] = index;
+                fill[bucket] += 1;
+            }
+        }
+    });
+    return { cell, originX, originZ, cols, rows, starts, items, colliders: list, stamp: new Uint32Array(list.length), mark: 0 };
 }
 
 /**
- * v5 movement: test each segment's local AABB colliders after inverse transform.
- * Also tests flat world colliders (yaw≈0 props like barrels) if provided.
+ * Colliders whose AABB overlaps the closed rectangle box = [minX, maxX, minZ, maxZ]
+ * (a Float64Array or array; same answer as a brute-force scan, order unspecified).
+ * Writes them into `out` and returns the count. No allocation; taking the rectangle
+ * as an array keeps doubles unboxed when the call is not inlined. `trim = false`
+ * leaves out.length alone (hot paths that read only the first `count` entries).
  */
-export function isInsideSegmentParts(position, radius, segmentParts, worldColliders = []) {
-    if (worldColliders.length && isInsideAnyCollider(position, radius, worldColliders)) {
-        return true;
+export function queryStaticGridBox(grid, box, out, trim = true) {
+    const minX = box[0];
+    const maxX = box[1];
+    const minZ = box[2];
+    const maxZ = box[3];
+    let count = 0;
+    if (grid.mark >= 0xfffffffe) {
+        grid.stamp.fill(0);
+        grid.mark = 0;
     }
-    return (segmentParts || []).some((part) => {
-        const local = worldToLocal(position.x, position.z, part.transform);
-        return isInsideLocalAabbs(local.x, local.z, radius, part.localColliders);
-    });
+    grid.mark += 1;
+    const { cell, originX, originZ, cols, rows, starts, items, colliders, stamp, mark } = grid;
+    const c0 = Math.max(0, Math.floor((minX - originX) / cell));
+    const c1 = Math.min(cols - 1, Math.floor((maxX - originX) / cell));
+    const r0 = Math.max(0, Math.floor((minZ - originZ) / cell));
+    const r1 = Math.min(rows - 1, Math.floor((maxZ - originZ) / cell));
+    for (let row = r0; row <= r1; row += 1) {
+        for (let col = c0; col <= c1; col += 1) {
+            const bucket = row * cols + col;
+            for (let item = starts[bucket]; item < starts[bucket + 1]; item += 1) {
+                const index = items[item];
+                if (stamp[index] === mark) continue;
+                stamp[index] = mark;
+                const candidate = colliders[index];
+                if (candidate.maxX < minX || candidate.minX > maxX || candidate.maxZ < minZ || candidate.minZ > maxZ) continue;
+                out[count] = candidate;
+                count += 1;
+            }
+        }
+    }
+    if (trim) out.length = count;
+    return count;
 }
 
-export function resolveAxisSeparatedMoveSegments(
-    position,
-    delta,
-    radius,
-    segmentParts,
-    worldColliders,
-    bounds,
-) {
-    const blocked = (pos) => isInsideSegmentParts(pos, radius, segmentParts, worldColliders);
-    const result = { x: position.x, z: position.z };
-    const nextX = { x: result.x + delta.x, z: result.z };
-    if (!blocked(nextX)) result.x = nextX.x;
-    const nextZ = { x: result.x, z: result.z + delta.z };
-    if (!blocked(nextZ)) result.z = nextZ.z;
-    return clampToBounds(result, radius, bounds);
+const QUERY_BOX = new Float64Array(4);
+
+/** queryStaticGridBox over the closed rectangle [minX, maxX] × [minZ, maxZ]. No allocation. */
+export function queryStaticGridRect(grid, minX, maxX, minZ, maxZ, out, trim = true) {
+    QUERY_BOX[0] = minX;
+    QUERY_BOX[1] = maxX;
+    QUERY_BOX[2] = minZ;
+    QUERY_BOX[3] = maxZ;
+    return queryStaticGridBox(grid, QUERY_BOX, out, trim);
 }
 
-export function moveWithSegmentSubsteps(
-    position,
-    delta,
-    radius,
-    segmentParts,
-    worldColliders,
-    bounds,
-    maxStep = 0.12,
-) {
-    const distance = Math.hypot(delta.x, delta.z);
-    const steps = Math.max(1, Math.ceil(distance / maxStep));
-    const step = { x: delta.x / steps, z: delta.z / steps };
-    let result = { x: position.x, z: position.z };
-    for (let index = 0; index < steps; index += 1) {
-        result = resolveAxisSeparatedMoveSegments(
-            result,
-            step,
-            radius,
-            segmentParts,
-            worldColliders,
-            bounds,
-        );
-    }
-    return result;
+/** Colliders whose AABB overlaps the square of half-size `radius` around (x, z). No allocation. */
+export function queryStaticGrid(grid, x, z, radius, out, trim = true) {
+    QUERY_BOX[0] = x - radius;
+    QUERY_BOX[1] = x + radius;
+    QUERY_BOX[2] = z - radius;
+    QUERY_BOX[3] = z + radius;
+    return queryStaticGridBox(grid, QUERY_BOX, out, trim);
 }

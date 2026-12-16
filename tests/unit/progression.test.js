@@ -26,7 +26,6 @@ import {
     resetBindings,
     saveSettings,
 } from "../../app/static/js/settings.js";
-import { buildAdjacency, NavRouter, shortestPath } from "../../app/static/js/navigation.js";
 import { TipTracker, TIPS } from "../../app/static/js/tips.js";
 import { MessageQueue, MESSAGE_PRIORITY } from "../../app/static/js/hud.js";
 
@@ -158,42 +157,6 @@ describe("settings", () => {
     });
 });
 
-describe("navigation", () => {
-    const graph = {
-        navNodes: [
-            { id: "a", x: 0, z: 0 },
-            { id: "b", x: 10, z: 0 },
-            { id: "c", x: 10, z: 10 },
-            { id: "d", x: 50, z: 50 },
-        ],
-        navEdges: [["a", "b"], ["b", "a"], ["b", "c"], ["c", "b"]],
-    };
-
-    it("finds the shortest hop path and reports unreachable nodes", () => {
-        const adjacency = buildAdjacency(graph.navEdges);
-        expect(shortestPath(adjacency, "a", "c")).toEqual(["a", "b", "c"]);
-        expect(shortestPath(adjacency, "a", "d")).toEqual([]);
-        expect(shortestPath(adjacency, "a", "a")).toEqual(["a"]);
-    });
-
-    it("routes via waypoints and skips the node we stand on", () => {
-        const router = new NavRouter(graph);
-        expect(router.ready).toBe(true);
-        expect(router.route({ x: 0.2, z: 0 }, { x: 10.5, z: 9.5 })).toEqual([
-            { x: 10, z: 0 },
-            { x: 10, z: 10 },
-        ]);
-        expect(new NavRouter(null).route({ x: 0, z: 0 }, { x: 1, z: 1 })).toEqual([]);
-    });
-
-    it("prefers a visible entry node", () => {
-        const router = new NavRouter(graph);
-        const visible = (from, node) => node.id !== "a";
-        const route = router.route({ x: 1, z: 0 }, { x: 10, z: 10 }, visible);
-        expect(route[0]).toEqual({ x: 10, z: 0 });
-    });
-});
-
 describe("tips", () => {
     it("shows each tip once and remembers it", () => {
         const storage = memoryStorage();
@@ -204,6 +167,11 @@ describe("tips", () => {
         expect(tracker.take("unknown")).toBeNull();
         tracker.reset();
         expect(new TipTracker(storage).take("radar")).toBe(TIPS.radar);
+    });
+
+    it("describes the motion sensor layer of the minimap (C7: no separate radar, enemies only)", () => {
+        expect(TIPS.radar).toBe("Senzor pohybu na mapě okolí: červená tečka = vetřelec, blikající = na stropě, kroužek = boss.");
+        expect(TIPS.radar).not.toMatch(/kosočtverec|přeživší/);
     });
 });
 

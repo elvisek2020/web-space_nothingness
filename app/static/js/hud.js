@@ -1,4 +1,5 @@
 import { GAME_CONFIG, LEVEL_COUNT } from "./config.js";
+import { sensorClassName, sensorFlags } from "./ui/minimap-model.js";
 
 export const MESSAGE_PRIORITY = Object.freeze({
     info: 1,
@@ -61,6 +62,29 @@ export class MessageQueue {
         this.queue = [];
         this.hide();
     }
+
+    /**
+     * Drops the waiting messages that `stale(text)` marks as outdated; a stale message on
+     * screen gives way to the next one at once (GAME-6: an old "CÍL: …" after the objective
+     * changed). Allocates (rare: objective changes only).
+     * @param {(text: string) => boolean} stale
+     */
+    drop(stale) {
+        this.queue = this.queue.filter((item) => !stale(item.text));
+        if (this.current && stale(this.current.text)) {
+            this.cancel(this.timer);
+            this._next();
+        }
+    }
+}
+
+/** "Npx" strings of whole pixels, built once per value (PERF-4: no new string per dot and frame). */
+const PX_OFFSET = 1024;
+const PX_STRINGS = [];
+function pxString(value) {
+    const k = value + PX_OFFSET;
+    if (k < 0 || k >= 2 * PX_OFFSET) return `${value}px`;
+    return PX_STRINGS[k] ?? (PX_STRINGS[k] = `${value}px`);
 }
 
 export class Hud {
@@ -95,6 +119,18 @@ export class Hud {
         this.comboPanel = document.getElementById("combo-panel");
         this.comboValue = document.getElementById("combo-value");
         this.tipPanel = document.getElementById("tip-panel");
+        this.objectivePanel = document.getElementById("objective-panel");
+        this.objectiveValue = document.getElementById("objective-value");
+        this.alertFlash = document.getElementById("alert-flash");
+        // Motion sensor (GAME-4): a layer over the corner minimap, north up at the minimap's
+        // scale (setSensorView from ui/minimap.js); without a minimap a standalone disc.
+        this.remainingRow = document.getElementById("remaining-row");
+        this._sensor = { mode: "standalone", scale: 0, half: 0 };
+        this._nearest = new Float64Array(1);
+        this._dotFlags = [];
+        this._dotLeft = [];
+        this._dotTop = [];
+        this._lastObjective = null;
         this.lastBeep = 0;
         this._lastScore = null;
         this._lastRemaining = null;
@@ -178,6 +214,52 @@ export class Hud {
         this.remainingValue.textContent = label;
     }
 
+    /** UI-1: the "VETŘELCI" row stands out during the "Dočisti sektor" step. */
+    setRemainingHighlight(on) {
+        this.remainingRow?.classList.toggle("is-hunt", Boolean(on));
+    }
+
+    /**
+     * Drops queued HUD messages that are no longer true (GAME-6), see MessageQueue#drop.
+     * @param {(text: string) => boolean} stale
+     */
+    dropMessages(stale) {
+        this.messages.drop(stale);
+    }
+
+    /**
+     * Geometry of the motion sensor (GAME-4), called by the corner minimap: `true` = layer over
+     * the minimap canvas (scale in CSS px per metre, size = the canvas' CSS size), `false` =
+     * hidden (station map open), `null` = standalone disc (no minimap in this world).
+     * @param {boolean|null} mode
+     * @param {number} [scale]
+     * @param {number} [size]
+     */
+    setSensorView(mode, scale = 0, size = 0) {
+        const radar = this.radar;
+        const sensor = this._sensor;
+        if (mode === true && scale > 0 && size > 0) {
+            sensor.mode = "minimap";
+            sensor.scale = scale;
+            sensor.half = Math.round(size / 2);
+        } else if (mode === false) {
+            sensor.mode = "hidden";
+        } else {
+            sensor.mode = "standalone";
+            const css = radar?.clientWidth || 150;
+            sensor.half = Math.round(css / 2);
+            sensor.scale = Math.max(0.5, (sensor.half - 6) / GAME_CONFIG.radar.range);
+        }
+        if (!radar) return;
+        radar.classList.toggle("hidden", sensor.mode === "hidden");
+        radar.classList.toggle("radar-standalone", sensor.mode === "standalone");
+        // Cached pixels belong to the old geometry.
+        for (let index = 0; index < this._dotLeft.length; index += 1) {
+            this._dotLeft[index] = NaN;
+            this._dotTop[index] = NaN;
+        }
+    }
+
     setWeapon(label, ammo, type = null, loadout = null) {
         this.weaponValue.textContent = label;
         this.ammoValue.textContent = Number.isFinite(ammo) ? String(Math.max(0, Math.floor(ammo))) : "∞";
@@ -237,7 +319,29 @@ export class Hud {
     showBoss(name, location = "") {
         this.bossWarning.textContent = `⚠ BOSS · ${name.toUpperCase()}${location ? ` · ${location}` : ""}`;
         this.bossWarning.classList.remove("hidden");
-        this._later("boss", () => this.bossWarning.classList.add("hidden"), 3600);
+        this._later("boss", () => this.bossWarning.classList.add("hidden"), 2500);
+    }
+
+    /** Current objective of the v7 world ("CÍL: …", 02 §16 #3); empty hides the line. */
+    setObjective(label = "") {
+        if (!this.objectivePanel || this._lastObjective === label) return;
+        this._lastObjective = label;
+        this.objectiveValue.textContent = label;
+        this.objectivePanel.classList.toggle("hidden", !label);
+    }
+
+    /** White glare of the Dimmer (enemy:flash, strength 0–1); fades out through CSS. */
+    flashAlert(strength = 1) {
+        const element = this.alertFlash;
+        if (!element) return;
+        const peak = Math.max(0, Math.min(1, strength));
+        if (peak <= 0.02) return;
+        element.classList.add("flash");
+        element.style.opacity = String(0.35 + 0.6 * peak);
+        this._later("alert-flash", () => {
+            element.classList.remove("flash");
+            element.style.opacity = "";
+        }, 90);
     }
 
     showMessage(message, duration = 1800, priority = MESSAGE_PRIORITY.info) {
@@ -292,39 +396,52 @@ export class Hud {
         window.setTimeout(() => element.classList.remove("flash"), duration);
     }
 
+    /**
+     * Motion sensor (GAME-4, R8): enemies within GAME_CONFIG.radar.range as dots over the corner
+     * minimap, north up at the minimap's scale (the same pixel as ui/minimap-model.js#toMinimap);
+     * boss = ring, ceiling = blinking triangle, standing (speed ≤ SENSOR_RULES.stillSpeed) dimmed.
+     * Pickups and survivors are drawn by the minimap only: the arguments stay for the loop's
+     * call signature (createRadarSystem) and are ignored. The tracker beep follows the nearest
+     * enemy. No allocation: index loops, class names from a table, cached pixel strings; the
+     * entries (R3: reused by the providers) are read at once and never kept.
+     */
     updateRadar(player, enemies, pickups, survivors, elapsed) {
         const range = GAME_CONFIG.radar.range;
-        const playerPosition = player.camera.position;
-        const cos = Math.cos(-player.yaw);
-        const sin = Math.sin(-player.yaw);
-        let nearest = Infinity;
+        const range2 = range * range;
+        const position = player.camera.position;
+        const sensor = this._sensor;
+        if (sensor.half === 0) this.setSensorView(null);
+        const draw = sensor.mode !== "hidden";
+        // The nearest squared distance lives in a typed slot and the pixels are int32 (PERF-4):
+        // a double carried around the loop or passed to _radarDot is a heap number per contact
+        // in V8's mid tier; Math.floor(v + 0.5) never yields −0, which Math.round does (deopt).
+        const slot = this._nearest;
+        slot[0] = Infinity;
         let used = 0;
-        const place = (dx, dz, className) => {
-            if (Math.hypot(dx, dz) > range) return;
-            const localX = dx * cos - dz * sin;
-            const localZ = dx * sin + dz * cos;
-            this._radarDot(used, localX, localZ, range, className);
+        for (let index = 0; index < enemies.length; index += 1) {
+            const enemy = enemies[index];
+            const dx = enemy.position.x - position.x;
+            const dz = enemy.position.z - position.z;
+            const d2 = dx * dx + dz * dz;
+            slot[0] = Math.min(slot[0], d2);
+            if (!draw || d2 > range2) continue;
+            this._radarDot(
+                used,
+                (sensor.half + Math.floor(dx * sensor.scale + 0.5)) | 0,
+                (sensor.half + Math.floor(dz * sensor.scale + 0.5)) | 0,
+                sensorFlags(enemy.boss, enemy.ceiling, enemy.speed),
+            );
             used += 1;
-        };
-
-        enemies.forEach((enemy) => {
-            const dx = enemy.position.x - playerPosition.x;
-            const dz = enemy.position.z - playerPosition.z;
-            nearest = Math.min(nearest, Math.hypot(dx, dz));
-            place(dx, dz, `radar-enemy${enemy.boss ? " radar-boss" : ""}${enemy.ceiling ? " radar-ceiling" : ""}`);
-        });
-        pickups.forEach((pickup) => {
-            place(pickup.position.x - playerPosition.x, pickup.position.z - playerPosition.z, "radar-pickup");
-        });
-        survivors.forEach((survivor) => {
-            place(survivor.position.x - playerPosition.x, survivor.position.z - playerPosition.z, "radar-survivor");
-        });
+        }
+        const nearest2 = slot[0];
         // Pool: hide unused dots instead of removing/creating DOM every frame.
         for (let index = used; index < this._radarDots.length; index += 1) {
-            this._radarDots[index].hidden = true;
+            const dot = this._radarDots[index];
+            if (!dot.hidden) dot.hidden = true;
         }
 
-        if (Number.isFinite(nearest)) {
+        if (nearest2 < Infinity) {
+            const nearest = Math.sqrt(nearest2);
             const proximity = 1 - Math.min(nearest, range) / range;
             const interval = GAME_CONFIG.radar.beepFar
                 - proximity * (GAME_CONFIG.radar.beepFar - GAME_CONFIG.radar.beepNear);
@@ -335,18 +452,30 @@ export class Hud {
         }
     }
 
-    _radarDot(index, x, z, range, className) {
+    /** Dot `index` at whole CSS pixels (left, top) inside #radar with the class set of `flags`. */
+    _radarDot(index, left, top, flags) {
         let dot = this._radarDots[index];
         if (!dot) {
             dot = document.createElement("span");
             this.radar.appendChild(dot);
             this._radarDots[index] = dot;
+            this._dotFlags[index] = -1;
+            this._dotLeft[index] = NaN;
+            this._dotTop[index] = NaN;
         }
-        const fullClass = `radar-dot ${className}`;
-        if (dot.className !== fullClass) dot.className = fullClass;
-        dot.hidden = false;
-        dot.style.left = `${50 + (x / range) * 47}%`;
-        dot.style.top = `${50 + (z / range) * 47}%`;
+        if (this._dotFlags[index] !== flags) {
+            this._dotFlags[index] = flags;
+            dot.className = sensorClassName(flags);
+        }
+        if (dot.hidden) dot.hidden = false;
+        if (this._dotLeft[index] !== left) {
+            this._dotLeft[index] = left;
+            dot.style.left = pxString(left);
+        }
+        if (this._dotTop[index] !== top) {
+            this._dotTop[index] = top;
+            dot.style.top = pxString(top);
+        }
     }
 
     reset() {
@@ -360,12 +489,14 @@ export class Hud {
         this.setTurret(0);
         this.setSelfDestruct(null);
         this.setContextHint("");
+        this.setObjective("");
         this.setCombo(0, 1);
         this.bossWarning.classList.add("hidden");
         this.messages.clear();
         this.tipPanel?.classList.add("hidden");
         this.damageIndicator?.classList.add("hidden");
         this._radarDots.forEach((dot) => { dot.hidden = true; });
+        this.setRemainingHighlight(false);
         document.body.classList.remove("low-hp");
         this.lastBeep = 0;
     }

@@ -70,6 +70,18 @@ def _positive_env_int(name: str, default: int) -> int:
     return _env_int(name, default, minimum=1)
 
 
+def _env_float(name: str, default: float) -> float:
+    try:
+        value = float(os.getenv(name, str(default)))
+    except ValueError:
+        LOGGER.warning("Invalid %s value; using %s", name, default)
+        return default
+    if not math.isfinite(value) or value <= 0:
+        LOGGER.warning("Invalid %s value; using %s", name, default)
+        return default
+    return value
+
+
 def _env_bool(name: str, default: bool = False) -> bool:
     return os.getenv(name, str(default)).strip().lower() in {"1", "true", "yes", "on"}
 
@@ -85,33 +97,48 @@ RUN_RATE_LIMIT = _positive_env_int("RUN_RATE_LIMIT", 30)
 RUN_TOKEN_TTL_SECONDS = 6 * 60 * 60
 
 # --- Plausibility limits ------------------------------------------------------
-# Fastest believable pace through one sector. 0 disables the check (e2e tests that
-# skip sectors through the test API).
-MIN_SECONDS_PER_SECTOR = _env_int("MIN_SECONDS_PER_SECTOR", 15, minimum=0)
-# Generous score ceiling per reached sector, derived from app/static/js/config.js.
-# Kill score per sector = regular enemies + elite wave (score x1.5) + boss:
-#   S1  9 crawler*10 + alpha 220                                         =  310
-#   S2  6*10 + 6 stalker*25 + motherStalker 380                          =  590
-#   S3  7*10 + 4 hunter*30 + praetorian 300                              =  490
-#   S4  5*10 + 6 spitter*40 + mutant 420                                 =  710
-#   S5  6*10 + 5*30 + elite 5*10*1.5 + praetorian 300                    =  585
-#   S6  7*25 + 4*30 + elite 4*25*1.5 + alphaPack 3*220                   = 1105
-#   S7  9*30 + 4*25 + elite 5*30*1.5 + praetorianDuo 2*300               = 1195
-#   S8  7*40 + 6*30 + 3*25 + elite (5*40+3*30)*1.5 + mutant 420 + 2*30   = 1450
-#   S9  4*10 + 4*25 + 5*30 + 5*40 + elite (30+75+90+120)*1.5 + queen 750 = 1712.5
-# Worst sector (S9) plus extras that may also appear elsewhere:
-#   + 10 boss-summoned crawlers (10*10) + 3 reinforcement waves of 2 crawlers
-#     (6*10) + 5 self-destruct crawlers (5*10)                   -> 1922.5 kill points
-#   + per-kill environment bonus for all 52 enemies of that sector (18 regular,
-#     12 elite, boss, 10 summons, 6 reinforcements, 5 final crawlers), taking the
-#     larger of airlock 20 / barrel 25 (an enemy dies once)      -> 52*25 = 1300
-#   x combo multiplier up to 2                                   -> 6445
-#   + 2 survivors*250 + no-damage bonus 250*9                    -> 6445+500+2250 = 9195
-#   x safety factor 1.5 = 13792.5                                -> rounded up to 14000
-SCORE_PER_SECTOR_MAX = _positive_env_int("SCORE_PER_SECTOR_MAX", 14_000)
+# The defaults are mirrored in app/static/js/config/limits.js and recomputed from the
+# game configuration by app/static/js/score-ceiling.js (v7 station: kills, environment
+# bonuses, combo, survivors and sector bonuses of every sector, x safety factor 1.5).
+# tests/unit/score-ceiling.test.js and tests/test_runs.py::test_limits_match_frontend
+# fail when the three drift apart.
+#
+# Fastest believable pace through one sector. Clearing a v7 sector means killing
+# every enemy including the boss; the shortest route start -> boss is >= 120 m
+# (17 s of pure running at 7.2 m/s), so 30 s is still far below a real run.
+# 0 disables the check (e2e tests that skip sectors through the test API).
+MIN_SECONDS_PER_SECTOR = _env_int("MIN_SECONDS_PER_SECTOR", 30, minimum=0)
+# Cumulative score ceiling of a run that reached sector N (index N - 1). Each entry is the
+# sum of the per-sector ceilings of sectors 1..N computed from the game configuration by
+# score-ceiling.js#runCeilingByLevel (honest maximum of every sector x safety factor 1.5),
+# rounded up to 1000. A run that died in sector 1 can no longer claim the points of the
+# worst sector (the old flat rule allowed 17 000 x reached sector).
+#   per-sector ceilings: S1 3969, S2 5521.5, S3 5631.75, S4 6762.75, S5 7233,
+#   S6 9203.25, S7 10907.25, S8 12297.75, S9 16017.75 (S9: 65 enemies incl. the queen,
+#   environment bonus per enemy, combo x2, rounding, no-damage 250 x 9, exploration
+#   100 + terminal 150 = 10678.5 x 1.5)
+SCORE_CEILING_BY_LEVEL: tuple[int, ...] = (
+    4_000,
+    10_000,
+    16_000,
+    22_000,
+    30_000,
+    39_000,
+    50_000,
+    62_000,
+    78_000,
+)
+# Optional global multiplier of the table (operators can loosen it after a balance change
+# without a deploy); 1 = the computed table.
+SCORE_CEILING_SCALE = _env_float("SCORE_CEILING_SCALE", 1.0)
+if os.getenv("SCORE_PER_SECTOR_MAX"):
+    LOGGER.warning("SCORE_PER_SECTOR_MAX is no longer used; the ceiling follows SCORE_CEILING_BY_LEVEL")
 # Victory extra: self-destruct escape time bonus 60 s * 10 = 600, x combo 2,
 # x safety 1.5 = 1800 -> rounded up to 2000.
 VICTORY_BONUS_MAX = _env_int("VICTORY_BONUS_MAX", 2_000, minimum=0)
+# A sector-1 run above this score must be at least MIN_SECONDS_PER_SECTOR old: 500 points
+# need dozens of kills, which nobody manages within the first half minute of a run.
+EARLY_SCORE_THRESHOLD = 500
 
 # The score payload is tiny; anything bigger is abuse.
 API_MAX_BODY_BYTES = 1024
@@ -129,6 +156,7 @@ run_token_secret: bytes = load_run_secret(
 INVALID_RUN_MESSAGE = "Neplatný záznam běhu."
 EXPIRED_RUN_MESSAGE = "Záznam běhu vypršel."
 IMPLAUSIBLE_MESSAGE = "Skóre neodpovídá průběhu hry."
+ZERO_SCORE_MESSAGE = "Bez bodů se záznam do žebříčku neukládá."
 DUPLICATE_RUN_MESSAGE = "Tento běh už je uložený."
 SERVER_ERROR_MESSAGE = "Na stanici došlo k poruše. Zkus to prosím znovu."
 
@@ -224,6 +252,15 @@ class ScoreCreate(BaseModel):
     victory: bool = Field(default=False, strict=True)
     token: str = Field(min_length=1, max_length=512, strict=True)
 
+    @field_validator("score")
+    @classmethod
+    def validate_score(cls, value: int) -> int:
+        # Runs without points are never stored (same rule as game/scoring.js): they would
+        # only push real results out of the top 10.
+        if value == 0:
+            raise ValueError(ZERO_SCORE_MESSAGE)
+        return value
+
     @field_validator("name")
     @classmethod
     def validate_name(cls, value: str) -> str:
@@ -306,13 +343,21 @@ def _verify_run(token: str, now: float) -> RunClaims:
     return claims
 
 
+def score_ceiling(level: int, victory: bool) -> int:
+    """Highest plausible score of a run that reached ``level`` (1-based)."""
+    base = SCORE_CEILING_BY_LEVEL[level - 1]
+    return math.ceil(base * SCORE_CEILING_SCALE) + (VICTORY_BONUS_MAX if victory else 0)
+
+
 def _check_plausibility(payload: ScoreCreate, claims: RunClaims, now: float) -> None:
     elapsed = now - claims.issued_at
-    score_ceiling = SCORE_PER_SECTOR_MAX * payload.level + (VICTORY_BONUS_MAX if payload.victory else 0)
+    required = MIN_SECONDS_PER_SECTOR * (payload.level - 1)
+    if payload.level == 1 and payload.score > EARLY_SCORE_THRESHOLD:
+        required = MIN_SECONDS_PER_SECTOR
     if (
         (payload.victory and payload.level != LEVEL_COUNT)
-        or elapsed < MIN_SECONDS_PER_SECTOR * (payload.level - 1)
-        or payload.score > score_ceiling
+        or elapsed < required
+        or payload.score > score_ceiling(payload.level, payload.victory)
     ):
         raise _unprocessable(IMPLAUSIBLE_MESSAGE)
 
