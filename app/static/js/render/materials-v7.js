@@ -169,6 +169,67 @@ export const CREATURE_LOOK = Object.freeze({
     sac: Object.freeze({ color: 0x1c2613, emissive: 0x4f7a2a, emissiveIntensity: 0.09, opacity: 0.8, roughness: 0.12 }),
 });
 
+/**
+ * Window and prop glass (REN-2, hotfix v7.1): a dark, clear pane with a faint glint.
+ *
+ * The pane is alpha blended (no transmission pass): the picture gets `opacity` × what the
+ * pane itself sends to the eye. The pool's point lights and the flashlight mirrored in it as
+ * highlights of a radiance in the hundreds: a point light has no size, so the GGX peak
+ * 1 / (π α²) ≈ 24 000 at roughness 0.06 goes straight into the pixel. The result were burnt
+ * white dots with a bloom halo, and the ceiling strips of the environment map as bright bars
+ * in grazing views. Real fixtures are area lights; their mirror image in glass is F × their
+ * radiance, a few percent.
+ *
+ * `maxReflection` is the scene-linear ceiling of the specular light of the pane (lights and
+ * environment together), a soft knee in the pane's own shader: s' = s · m / (|s| + m). The
+ * picture gains at most opacity × maxReflection (0.2 × 0.18 = 0.036 scene-linear, a glint
+ * of ≈ 20 % display brightness on black space) whatever is mirrored (flashlight point
+ * blank, muzzle flash, explosion): far below the bloom threshold (6 / exposure ≥ 2.5).
+ * The roughness stays low on purpose: the glint keeps the size of a lamp's mirror image
+ * (the knee would turn a wide lobe into a large milky disc).
+ * The knee is a patch of the glass program (one program, as before: the glass is the only
+ * transparent MeshPhysicalMaterial without maps); it compiles with the sector prewarm.
+ */
+export const GLASS_LOOK = Object.freeze({
+    color: 0x10161b,
+    opacity: 0.2,
+    roughness: 0.06,
+    maxReflection: 0.18,
+});
+
+export const GLASS_PROGRAM_KEY = "orion-glass-v1";
+
+const GLASS_SPECULAR = "vec3 totalSpecular = reflectedLight.directSpecular + reflectedLight.indirectSpecular;";
+
+/**
+ * Limits the specular light of a MeshPhysicalMaterial to `maxReflection` (scene-linear) with
+ * a soft knee on its luminance, so the highlight keeps its colour and a smooth edge. One
+ * uniform object per material: the ceiling can be tuned at run time without a new program.
+ * @param {THREE.MeshPhysicalMaterial} material
+ * @param {number} maxReflection
+ * @returns {THREE.MeshPhysicalMaterial}
+ */
+export function applyGlassPatch(material, maxReflection = GLASS_LOOK.maxReflection) {
+    const uniform = { value: maxReflection };
+    material.userData.glassPatch = true;
+    material.userData.glassMaxReflection = uniform;
+    material.onBeforeCompile = (shader) => {
+        shader.uniforms.uGlassMaxReflection = uniform;
+        if (!shader.fragmentShader.includes(GLASS_SPECULAR)) {
+            // A three.js update moved the line: the pane keeps its parameters, only the knee is gone.
+            console.warn("[ORION-9] glass patch: the specular line of the physical shader was not found");
+            return;
+        }
+        shader.fragmentShader = shader.fragmentShader
+            .replace("#include <common>", "#include <common>\nuniform float uGlassMaxReflection;")
+            .replace(GLASS_SPECULAR, `${GLASS_SPECULAR}
+	float orionGlassLuma = max( dot( totalSpecular, vec3( 0.2126, 0.7152, 0.0722 ) ), 0.0 );
+	totalSpecular *= uGlassMaxReflection / ( orionGlassLuma + uGlassMaxReflection );`);
+    };
+    material.customProgramCacheKey = () => GLASS_PROGRAM_KEY;
+    return material;
+}
+
 /** Type colour with `amount` of its saturation removed (linear luminance kept). */
 export function desaturated(color, amount) {
     const out = new THREE.Color(color);
@@ -270,14 +331,15 @@ export function createMaterialsV7(env) {
         // No bake patch, no transmission (an extra pass); the caller puts the mesh on LAYERS.VFX.
         // Dark, clear pane (D8): mostly Fresnel reflections, so the stars behind the
         // windows stay visible; a light diffuse colour made the panes look milky.
-        return share(new THREE.MeshPhysicalMaterial({
-            color: 0x10161b,
-            roughness: 0.06,
+        // REN-2: a faint glint instead of burnt mirror images of the point lights (GLASS_LOOK).
+        return share(applyGlassPatch(new THREE.MeshPhysicalMaterial({
+            color: GLASS_LOOK.color,
+            roughness: GLASS_LOOK.roughness,
             metalness: 0,
             transparent: true,
-            opacity: 0.2,
+            opacity: GLASS_LOOK.opacity,
             depthWrite: false,
-        }), `v7-surface:${key}`);
+        })), `v7-surface:${key}`);
     }
 
     function surfaceMaterial(kind, options = {}) {

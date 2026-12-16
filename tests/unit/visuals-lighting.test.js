@@ -10,6 +10,8 @@ import { countSceneLights, DEFAULT_LIGHT_BUDGETS, FixedLightPool } from "../../a
 import {
     ambientColor,
     createLightingV7,
+    createPoolFocus,
+    FOCUS_DOOR_RADIUS,
     prepareLightingSession,
     restoreLightingSession,
 } from "../../app/static/js/render/lighting-rig-v7.js";
@@ -254,6 +256,116 @@ describe("v7 lighting rig", () => {
             expect(light).toBeLessThanOrEqual(1);
         }
         rig.dispose();
+    });
+});
+
+// REN-1 (hotfix v7.1): the rig tells the pool where the camera is and which doors are near, so
+// the pool keeps a key light in the camera's room and behind the door the player walks to.
+describe("pool focus of the lighting rig (REN-1)", () => {
+    const door = (id, a, b, x, z, extra = {}) => ({ id, a, b, x, z, width: 2, height: 2.2, axis: "z", kind: "door", ...extra });
+    /** makeWorld() plus doors between its rooms and a door runtime with settable state. */
+    function worldWithDoors() {
+        const world = makeWorld();
+        world.doors = [
+            door("d01", "room-0", "room-1", 10, 4),
+            door("d12", "room-1", "room-2", 20, 4),
+            door("d23", "room-2", "room-3", 30, 4),
+            door("portal", "room-0", "room-3", 5, 8, { kind: "open" }), // a zone border, always open
+        ];
+        const state = { openness: new Map(), locked: new Set() };
+        world.worldHooks = {
+            doors: {
+                getOpenness: (id) => state.openness.get(id) ?? 0,
+                isLocked: (id) => state.locked.has(id),
+            },
+        };
+        world.collision = {
+            roomAt: (x, z) => world.rooms.find((r) => x >= r.bounds.minX && x < r.bounds.maxX && z >= r.bounds.minZ && z < r.bounds.maxZ)?.id ?? null,
+        };
+        return { world, state };
+    }
+    function recorder() {
+        const calls = [];
+        return { calls, setFocus(roomId, entries, count) { calls.push({ roomId, entries: entries ? entries.slice(0, count).map((entry) => ({ ...entry })) : [] }); } };
+    }
+
+    it("hands the pool the camera's room and its doors that are near and can be walked through", () => {
+        const { world, state } = worldWithDoors();
+        const pool = recorder();
+        const focus = createPoolFocus(world, pool);
+        expect(focus.active).toBe(true);
+        // In room-0, 3 m from the door to the corridor: one entry, closed.
+        expect(focus.update(7, 4)).toBe(1);
+        expect(focus.roomId).toBe("room-0");
+        expect(pool.calls.at(-1)).toEqual({ roomId: "room-0", entries: [{ roomId: "room-1", x: 10, z: 4, open: false }] });
+        // The always-open portal is no door: both sides are in sight all the time.
+        expect(pool.calls.at(-1).entries.some((entry) => entry.roomId === "room-3")).toBe(false);
+        // The leaves moved: open.
+        state.openness.set("d01", 0.05);
+        focus.update(7, 4);
+        expect(pool.calls.at(-1).entries[0].open).toBe(true);
+        // A locked door leads nowhere.
+        state.locked.add("d01");
+        expect(focus.update(7, 4)).toBe(0);
+        state.locked.clear();
+        // In the corridor: both of its doors, each with the room on the other side.
+        expect(focus.update(15, 4)).toBe(2);
+        expect(pool.calls.at(-1).roomId).toBe("room-1");
+        expect(pool.calls.at(-1).entries.map((entry) => entry.roomId).sort()).toEqual(["room-0", "room-2"]);
+        // A door farther than FOCUS_DOOR_RADIUS is not handed over.
+        expect(FOCUS_DOOR_RADIUS).toBeGreaterThan(7);
+        expect(focus.update(0.5, 4)).toBe(0);
+        expect(pool.calls.at(-1)).toEqual({ roomId: "room-0", entries: [] });
+    });
+
+    it("keeps the last room between cells and reuses its entry records", () => {
+        const { world } = worldWithDoors();
+        const seen = [];
+        const pool = { setFocus(roomId, entries, count) { seen.push({ roomId, entries, count }); } };
+        const focus = createPoolFocus(world, pool);
+        focus.update(15, 4);
+        focus.update(15, 40); // outside every room (a door frame between two grid cells)
+        expect(focus.roomId).toBe("room-1");
+        expect(seen.at(-1).roomId).toBe("room-1");
+        focus.update(15, 4);
+        // The same array and records every frame: nothing is allocated per frame.
+        expect(seen[2].entries).toBe(seen[0].entries);
+        expect(seen[2].entries[0]).toBe(seen[0].entries[0]);
+        focus.dispose();
+        expect(seen.at(-1)).toMatchObject({ roomId: null, count: 0 });
+        // Without a pool that takes a focus (legacy pool) it does nothing.
+        const idle = createPoolFocus(world, {});
+        expect(idle.active).toBe(false);
+        expect(idle.update(15, 4)).toBe(0);
+    });
+
+    it("the rig feeds the fixed pool every frame: key light in the camera's room, entry when walking to a door", () => {
+        const { world, state } = worldWithDoors();
+        const ctx = makeCtx({ budget: DEFAULT_LIGHT_BUDGETS.low });
+        const rig = createLightingV7(ctx, world, { number: 1, accent: 0x44ccff }, { quality: "low", test: true });
+        let t = step(rig, ctx, 30);
+        expect(rig.focus.roomId).toBe("room-0");
+        expect(ctx.lights.focusState().roomId).toBe("room-0");
+        const key = ctx.lights.focusState().roomKey;
+        expect(rig.anchors.find((anchor) => anchor.id === key)?.roomId).toBe("room-0");
+        expect(ctx.lights.getAssignedAnchorIds()).toContain(key);
+        // Walk towards the corridor door at 7.2 m/s: the corridor is an entry, its key light is lit.
+        const frame = { player: { camera: ctx.camera } };
+        for (let i = 0; i < 40 && ctx.camera.position.x < 9.4; i += 1) {
+            ctx.camera.position.x += 7.2 / 60;
+            if (ctx.camera.position.x > 7.4) state.openness.set("d01", 1);
+            rig.update(1 / 60, t, frame);
+            t += 1 / 60;
+        }
+        const focus = ctx.lights.focusState();
+        expect(focus.entryRooms).toEqual(["room-1"]);
+        const entryKey = focus.entryKeys[0];
+        expect(rig.anchors.find((anchor) => anchor.id === entryKey)?.roomId).toBe("room-1");
+        const slot = ctx.lights.getAssignedAnchorIds().indexOf(entryKey);
+        expect(slot).toBeGreaterThanOrEqual(0);
+        expect(ctx.lights.getSlotFades()[slot]).toBe(1);
+        rig.dispose();
+        expect(ctx.lights.focusState().roomId).toBeNull();
     });
 });
 

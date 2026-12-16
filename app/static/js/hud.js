@@ -404,8 +404,16 @@ export class Hud {
      * call signature (createRadarSystem) and are ignored. The tracker beep follows the nearest
      * enemy. No allocation: index loops, class names from a table, cached pixel strings; the
      * entries (R3: reused by the providers) are read at once and never kept.
+     *
+     * MAP-1: with a `mask` (the minimap's sensorMask, ui/minimap-model.js#createSensorMask) a
+     * contact is drawn only in a revealed room or corridor (a room known only from the
+     * terminal's plan shows none) and never while the enemy is in a duct. The beep still
+     * follows the nearest enemy, drawn or not: the tracker hears what the map cannot place
+     * yet. Without a mask (no minimap in this world: standalone disc) every contact in range
+     * is drawn.
+     * @param {{ shows(point: { x: number, z: number }): boolean }|null} [mask]
      */
-    updateRadar(player, enemies, pickups, survivors, elapsed) {
+    updateRadar(player, enemies, pickups, survivors, elapsed, mask = null) {
         const range = GAME_CONFIG.radar.range;
         const range2 = range * range;
         const position = player.camera.position;
@@ -425,6 +433,8 @@ export class Hud {
             const d2 = dx * dx + dz * dz;
             slot[0] = Math.min(slot[0], d2);
             if (!draw || d2 > range2) continue;
+            // MAP-1: the point object goes to the mask (no double crosses the call, PERF-4).
+            if (mask !== null && (enemy.inVent === true || !mask.shows(enemy.position))) continue;
             this._radarDot(
                 used,
                 (sensor.half + Math.floor(dx * sensor.scale + 0.5)) | 0,

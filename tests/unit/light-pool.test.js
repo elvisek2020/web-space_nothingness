@@ -434,14 +434,16 @@ describe("anchor assignment", () => {
     });
 
     it("accepts injected flicker functions (D's visuals/flicker.js)", () => {
+        // "alarm": a slow pattern. The hard ones (faulty, strobe) get a floor where they are
+        // the only light (REN-1, see "a faulty fixture never takes the whole picture with it").
         const pool = new FixedLightPool(new THREE.Scene(), LOW);
         const flickerFactor = vi.fn(() => 0.25);
         const phase = vi.fn(() => 0.5);
-        pool.setAnchors([anchor("a", 1, 0, { flicker: "strobe" })]);
+        pool.setAnchors([anchor("a", 1, 0, { flicker: "alarm" })]);
         pool.setFlickerFunctions({ flickerFactor, anchorPhase: phase });
         run(pool, 0.5);
         expect(phase).toHaveBeenCalledWith("a");
-        expect(flickerFactor).toHaveBeenCalledWith("strobe", expect.any(Number), 0.5);
+        expect(flickerFactor).toHaveBeenCalledWith("alarm", expect.any(Number), 0.5);
         expect(pool.staticLights[0].intensity).toBeCloseTo(0.5);
     });
 
@@ -463,6 +465,790 @@ describe("anchor assignment", () => {
         run(pool, 0.5);
         expect(pool.getAssignedAnchorIds()).toContain("near");
         expect(pool.stats().anchors).toBe(701);
+    });
+});
+
+// REN-1 (hotfix v7.1): "when I walk, the picture blinks dark now and then, as if all the lights
+// went out at once". Running into another room moved most slots to new anchors together: every
+// slot faded out, jumped and faded in, so the sum of the static lights fell to a fifth for
+// ≈ 0.3 s and the lights of the room came on only after the player was inside.
+describe("anchors lead a moving viewer and slots move one group at a time (REN-1)", () => {
+    /** Two rooms along x: room A around x = 0, room B around x = 14 (three anchors each). */
+    function twoRooms() {
+        return [
+            anchor("a1", -3, 0, { roomId: "A" }), anchor("a2", 0, 0, { roomId: "A" }), anchor("a3", 3, 0, { roomId: "A" }),
+            anchor("b1", 11, 0, { roomId: "B" }), anchor("b2", 14, 0, { roomId: "B" }), anchor("b3", 17, 0, { roomId: "B" }),
+        ];
+    }
+    const sum = (pool) => pool.staticLights.reduce((total, light) => total + light.intensity, 0);
+    /** Runs from x0 to x1 at `speed` m/s; returns the lowest sum of the static lights and when "b1" was lit. */
+    function runThrough(pool, x0, x1, speed, elapsed) {
+        const dt = 1 / 60;
+        let lowest = Infinity;
+        let b1LitAt = null;
+        let x = x0;
+        let t = elapsed;
+        while (x < x1) {
+            x += speed * dt;
+            t += dt;
+            pool.update(dt, { x, z: 0 }, t);
+            lowest = Math.min(lowest, sum(pool));
+            if (b1LitAt === null && pool.getAssignedAnchorIds().includes("b1")) b1LitAt = x;
+        }
+        return { lowest, b1LitAt, elapsed: t, x };
+    }
+
+    it("never lets more than one slot per group of three fade out at the same time", () => {
+        expect(LIGHT_POOL_TUNING.switchGroup).toBe(3);
+        for (const [budget, limit] of [[LOW, 1], [HIGH, 2]]) {
+            const anchors = [];
+            for (let index = 0; index < budget.pointStatic; index += 1) anchors.push(anchor(`a${index}`, index - 2, 0, { roomId: "A" }));
+            for (let index = 0; index < budget.pointStatic; index += 1) anchors.push(anchor(`b${index}`, 18 + index, 0, { roomId: "B" }));
+            const pool = new FixedLightPool(new THREE.Scene(), budget);
+            pool.setAnchors(anchors);
+            let elapsed = run(pool, 1, { x: 0, z: 0 });
+            const full = sum(pool);
+            expect(full).toBeCloseTo(budget.pointStatic * 2);
+            // The viewer is suddenly at room B (a jump: no look-ahead): every slot has to move,
+            // and room A is still in sight (within range, no room filter).
+            let lowest = Infinity;
+            let fading = 0;
+            for (let frame = 0; frame < 60 * 6; frame += 1) {
+                elapsed += 1 / 60;
+                pool.update(1 / 60, { x: 20, z: 0 }, elapsed);
+                lowest = Math.min(lowest, sum(pool));
+                const down = pool.staticLights.filter((light, index) => {
+                    const id = pool.getAssignedAnchorIds()[index];
+                    return id !== null && id.startsWith("a") && light.intensity < 2 - 1e-6;
+                }).length;
+                fading = Math.max(fading, down);
+            }
+            expect(fading, `slots fading out at once (${budget.pointStatic} slots)`).toBeLessThanOrEqual(limit);
+            // The sum never drops by more than the group that is on its way.
+            expect(lowest).toBeGreaterThanOrEqual(full - limit * 2 - 1e-6);
+            expect(pool.getAssignedAnchorIds().every((id) => id.startsWith("b"))).toBe(true);
+            expect(sum(pool)).toBeCloseTo(full);
+        }
+    });
+
+    it("the nearest new anchor gets its slot first", () => {
+        const anchors = [anchor("a1", 0, 0), anchor("a2", 1, 0), anchor("a3", 2, 0), anchor("far", 26, 0), anchor("mid", 23, 0), anchor("near", 20.5, 0)];
+        const pool = new FixedLightPool(new THREE.Scene(), LOW);
+        const lit = [];
+        pool.setAnchors(anchors);
+        const elapsed = run(pool, 1, { x: 0, z: 0 });
+        pool.onAnchorAssigned = (id, assigned) => { if (assigned) lit.push(id); };
+        run(pool, 3, { x: 20, z: 0 }, elapsed);
+        expect(lit).toEqual(["near", "mid", "far"]);
+    });
+
+    it("a slot on a switched-off anchor does not wait for its turn", () => {
+        const anchors = [anchor("a1", 0, 0), anchor("a2", 1, 0), anchor("a3", 2, 0), anchor("b1", 5, 0), anchor("b2", 6, 0), anchor("b3", 7, 0)];
+        const pool = new FixedLightPool(new THREE.Scene(), LOW);
+        pool.setAnchors(anchors);
+        const elapsed = run(pool, 1, { x: 0, z: 0 });
+        anchors.slice(0, 3).forEach((item) => { item.powerScale = 0; });
+        // All three emit nothing: they leave together (0.25 s assignment + 0.2 s fade + margin).
+        run(pool, 0.6, { x: 0, z: 0 }, elapsed);
+        expect(pool.getAssignedAnchorIds().sort()).toEqual(["b1", "b2", "b3"]);
+    });
+
+    it("slots on a room outside the room filter keep their light until their turn, then leave fast (second pass)", () => {
+        // First pass: such slots left together, at once. On low all three static lights were
+        // then dark for 0.1–0.2 s while their replacements faded in: a fixture outside the
+        // filter still lights the corridor next to its room (no pool light casts a shadow).
+        for (const [budget, limit] of [[LOW, 1], [HIGH, 2]]) {
+            const anchors = [];
+            for (let index = 0; index < budget.pointStatic; index += 1) anchors.push(anchor(`a${index}`, index * 0.5, 0, { roomId: "A" }));
+            for (let index = 0; index < budget.pointStatic; index += 1) anchors.push(anchor(`b${index}`, 5 + index * 0.5, 0, { roomId: "B" }));
+            const pool = new FixedLightPool(new THREE.Scene(), budget);
+            const filter = new Set(["A", "B"]);
+            pool.setRoomFilter(filter);
+            pool.setAnchors(anchors);
+            let elapsed = run(pool, 1.01, { x: 0, z: 0 });
+            expect(pool.getAssignedRoomIds().every((id) => id === "A")).toBe(true);
+            const full = sum(pool);
+            // Room A is no longer active (the viewer stepped into a room that does not see it).
+            filter.delete("A");
+            const dt = 1 / 60;
+            let lowest = Infinity;
+            let mostAway = 0;
+            let doneAt = null;
+            for (let frame = 0; frame < 120; frame += 1) {
+                elapsed += dt;
+                pool.update(dt, { x: 0, z: 0 }, elapsed);
+                lowest = Math.min(lowest, sum(pool));
+                mostAway = Math.max(mostAway, pool.getSlotFades().filter((fade) => fade < LIGHT_POOL_TUNING.transitSettledFade).length);
+                if (frame === 0) {
+                    // The assignment ran in this very update (no wait for the 4 Hz tick) and the first group is on its way …
+                    expect(pool.staticLights.filter((light) => light.intensity < 2).length).toBe(limit);
+                }
+                if (doneAt === null && pool.getAssignedRoomIds().every((id) => id === "B")) doneAt = (frame + 1) * dt;
+            }
+            // … never more than one group away, so most of the light is there all the time …
+            expect(mostAway, `${budget.pointStatic} slots`).toBeLessThanOrEqual(limit);
+            expect(lowest).toBeGreaterThanOrEqual(full - 2 * limit - 1e-6);
+            // … and the last slot has left room A within three turns of keyFadeOutS + ¾ of a fade-in.
+            const turn = LIGHT_POOL_TUNING.keyFadeOutS + LIGHT_POOL_TUNING.transitSettledFade * LIGHT_POOL_TUNING.fadeS;
+            expect(doneAt).not.toBeNull();
+            expect(doneAt).toBeLessThanOrEqual(3 * turn + 4 * dt);
+            expect(sum(pool)).toBeCloseTo(full);
+        }
+    });
+
+    it("scores anchors from where a moving viewer will be; a standing or teleported viewer has no look-ahead", () => {
+        const pool = new FixedLightPool(new THREE.Scene(), LOW);
+        pool.setAnchors(twoRooms());
+        let elapsed = run(pool, 1, { x: 0, z: 0 });
+        expect(pool.lookAhead()).toMatchObject({ x: 0, z: 0, share: 0 });
+        // Walking at 7.2 m/s along x: the point is lookAheadS ahead, capped at lookAheadMaxM.
+        const dt = 1 / 60;
+        let x = 0;
+        for (let frame = 0; frame < 30; frame += 1) {
+            x += 7.2 * dt;
+            elapsed += dt;
+            pool.update(dt, { x, z: 0 }, elapsed);
+        }
+        const ahead = pool.lookAhead();
+        const expected = Math.min(LIGHT_POOL_TUNING.lookAheadMaxM, 7.2 * LIGHT_POOL_TUNING.lookAheadS);
+        expect(ahead.x - x).toBeGreaterThan(expected * 0.9);
+        expect(ahead.x - x).toBeLessThanOrEqual(expected + 1e-6);
+        expect(ahead.z).toBeCloseTo(0, 6);
+        expect(ahead.share).toBeGreaterThan(0.8);
+        // Standing still: back at the viewer within a few frames.
+        elapsed = run(pool, 1, { x, z: 0 }, elapsed);
+        expect(pool.lookAhead().x).toBeCloseTo(x, 3);
+        expect(pool.lookAhead().share).toBeLessThan(0.01);
+        // A jump (new sector, respawn, test teleport) is not movement.
+        pool.update(dt, { x: x + 30, z: 0 }, elapsed + dt);
+        expect(pool.lookAhead()).toMatchObject({ x: x + 30, share: 0 });
+    });
+
+    it("lights the first anchor of the next room before a running viewer gets there, without a dark gap", () => {
+        // Low profile: three slots. The door between the rooms would be at x ≈ 7.
+        const pool = new FixedLightPool(new THREE.Scene(), LOW);
+        pool.setAnchors(twoRooms());
+        const elapsed = run(pool, 1, { x: 0, z: 0 });
+        const full = sum(pool);
+        expect(pool.getAssignedAnchorIds().sort()).toEqual(["a1", "a2", "a3"]);
+        const result = runThrough(pool, 0, 14, 7.2, elapsed);
+        // "b1" (x = 11) is assigned while the viewer is still on the near side of the door.
+        expect(result.b1LitAt).not.toBeNull();
+        expect(result.b1LitAt).toBeLessThan(8);
+        // Never fewer than two of the three lights' worth on the way.
+        expect(result.lowest).toBeGreaterThanOrEqual(full - 2 - 1e-6);
+        run(pool, 2, { x: 14, z: 0 }, result.elapsed);
+        expect(pool.getAssignedAnchorIds().sort()).toEqual(["b1", "b2", "b3"]);
+        expect(sum(pool)).toBeCloseTo(full);
+    });
+});
+
+// REN-1, second pass (hotfix v7.1). The verification of the first pass still found rooms that
+// stayed dark for 0.2–0.5 s after the player had walked in: on low the one slot that moved in
+// time went to the weak emergency lamp of the next room (3 m bonus), the ceiling fixture came
+// on 0.3 s after the player was inside. Key lights: the fixture that gives the most light in
+// the viewer's room and behind the door the viewer walks to always holds a slot, and gets it
+// fast.
+describe("key lights: the viewer's room and the room behind the next door are lit (REN-1)", () => {
+    const sum = (pool) => pool.staticLights.reduce((total, light) => total + light.intensity, 0);
+    const litBy = (pool, id) => {
+        const index = pool.getAssignedAnchorIds().indexOf(id);
+        return index < 0 ? 0 : pool.getSlotFades()[index];
+    };
+    /**
+     * Corridor A (x ≤ 10, three ceiling fixtures) and room B behind a door at x = 10: a strong
+     * ceiling fixture 4 m in and a weak emergency lamp near the door.
+     */
+    function corridorAndRoom() {
+        return [
+            anchor("a1", 0, 0, { roomId: "A", intensity: 12 }), anchor("a2", 3.5, 0, { roomId: "A", intensity: 12 }),
+            anchor("a3", 7, 0, { roomId: "A", intensity: 12 }),
+            anchor("b-main", 14, 0, { roomId: "B", intensity: 12, range: 14, y: 4.5 }),
+            anchor("b-exit", 11.5, 1.5, { roomId: "B", kind: "emergency", intensity: 2.4, range: 6, flicker: "pulse" }),
+        ];
+    }
+    const DOOR = Object.freeze({ roomId: "B", x: 10, z: 0, open: false });
+    /** Walks along x at `speed`, with the focus of room A and its door, until x1. */
+    function walk(pool, x0, x1, speed, elapsed, each = () => {}) {
+        const dt = 1 / 60;
+        let x = x0;
+        let t = elapsed;
+        while (x < x1) {
+            x += speed * dt;
+            t += dt;
+            pool.setFocus(x < DOOR.x ? "A" : "B", x < DOOR.x ? [DOOR] : [{ roomId: "A", x: DOOR.x, z: 0, open: true }]);
+            pool.update(dt, { x, z: 0 }, t);
+            each(x, t);
+        }
+        return t;
+    }
+
+    it("keeps the strongest fixture of the viewer's room lit although weaker lamps are nearer", () => {
+        // Low: three slots. Three lamps with the emergency bonus stand nearer than the ceiling fixture.
+        const anchors = [
+            anchor("e1", 1, 0, { roomId: "R", kind: "emergency", intensity: 2.4, range: 6 }),
+            anchor("e2", -1, 0, { roomId: "R", kind: "emergency", intensity: 2.4, range: 6 }),
+            anchor("e3", 0, 1, { roomId: "R", kind: "emergency", intensity: 2.4, range: 6 }),
+            anchor("main", 5, 0, { roomId: "R", intensity: 12, range: 14, y: 4.5 }),
+        ];
+        const pool = new FixedLightPool(new THREE.Scene(), LOW);
+        pool.setAnchors(anchors);
+        run(pool, 1);
+        // By distance alone the ceiling fixture has no slot …
+        expect(pool.getAssignedAnchorIds()).not.toContain("main");
+        // … with the viewer's room known it is the first of its two key lights.
+        pool.setFocus("R", []);
+        run(pool, 1, { x: 0, z: 0 }, 1);
+        expect(LIGHT_POOL_TUNING.roomKeys).toBe(2);
+        expect(pool.focusState()).toMatchObject({ roomId: "R", roomKey: "main", entryRooms: [], entryKeys: [] });
+        expect(pool.focusState().roomKeys).toHaveLength(2);
+        expect(pool.getKeyAnchorIds()[0]).toBe("main");
+        expect(litBy(pool, "main")).toBe(1);
+        expect(pool.stats().keys).toBe(2);
+    });
+
+    it("the main lights of the viewer's room come before the entry, the entry before the accents (low)", () => {
+        // Room R: two ceiling fixtures and an emergency lamp (3 m bonus) right next to the viewer;
+        // a door 6 m ahead leads to room N with its own ceiling fixture.
+        const anchors = [
+            anchor("r-near", 1, 2, { roomId: "R", intensity: 12, range: 14, y: 4.5 }),
+            anchor("r-ahead", 5, 2, { roomId: "R", intensity: 12, range: 14, y: 4.5 }),
+            anchor("r-exit", 0.5, -1, { roomId: "R", kind: "emergency", intensity: 2.4, range: 6, flicker: "pulse" }),
+            anchor("n-main", 11, 0, { roomId: "N", intensity: 12, range: 14, y: 4.5 }),
+        ];
+        const pool = new FixedLightPool(new THREE.Scene(), LOW);
+        pool.setAnchors(anchors);
+        pool.setFocus("R", [{ roomId: "N", x: 8, z: 0, open: false }]);
+        let elapsed = run(pool, 1, { x: 0, z: 0 });
+        // Standing: both ceiling fixtures and the emergency lamp.
+        expect(pool.getAssignedAnchorIds().sort()).toEqual(["r-ahead", "r-exit", "r-near"]);
+        // Running to the door: the key light of room N takes the slot of the emergency lamp,
+        // not that of the ceiling fixture ahead (which a score by distance alone gave up).
+        const dt = 1 / 60;
+        let x = 0;
+        let darkest = 1;
+        while (x < 4) {
+            x += 7.2 * dt;
+            elapsed += dt;
+            pool.setFocus("R", [{ roomId: "N", x: 8, z: 0, open: false }]);
+            pool.update(dt, { x, z: 0 }, elapsed);
+            darkest = Math.min(darkest, litBy(pool, "r-near"), litBy(pool, "r-ahead"));
+        }
+        expect(pool.focusState()).toMatchObject({ roomKeys: expect.arrayContaining(["r-near", "r-ahead"]), entryRooms: ["N"], entryKeys: ["n-main"] });
+        expect(pool.getAssignedAnchorIds().sort()).toEqual(["n-main", "r-ahead", "r-near"]);
+        expect(darkest).toBe(1);
+        expect(litBy(pool, "n-main")).toBe(1);
+    });
+
+    it("the ceiling fixture of the next room is fully lit before a running viewer reaches the door (low)", () => {
+        const pool = new FixedLightPool(new THREE.Scene(), LOW);
+        pool.setAnchors(corridorAndRoom());
+        pool.setFocus("A", [DOOR]);
+        let elapsed = run(pool, 1, { x: 0, z: 0 });
+        // Standing 10 m away: no entry, the corridor has all three slots.
+        expect(pool.getAssignedAnchorIds().sort()).toEqual(["a1", "a2", "a3"]);
+        expect(pool.focusState().entryRooms).toEqual([]);
+        expect(sum(pool)).toBeCloseTo(36);
+        let litAt = null;
+        let atDoor = null;
+        let first = null;
+        let mostMoving = 0;
+        elapsed = walk(pool, 0, 13, 7.2, elapsed, (x) => {
+            if (first === null && pool.getAssignedRoomIds().includes("B")) first = pool.getAssignedAnchorIds()[pool.getAssignedRoomIds().indexOf("B")];
+            if (litAt === null && litBy(pool, "b-main") >= 1) litAt = x;
+            if (atDoor === null && x >= DOOR.x) atDoor = litBy(pool, "b-main");
+            mostMoving = Math.max(mostMoving, pool.getSlotFades().filter((fade) => fade < 1).length);
+        });
+        // Asked for at entryRadiusM before the door, lit keyFadeOutS + fadeS later: well before the door.
+        expect(litAt).not.toBeNull();
+        expect(litAt).toBeLessThan(DOOR.x - 2.6); // the trigger radius of a door (hatch 2.2 m)
+        expect(atDoor).toBe(1);
+        // The first slot of room B went to its ceiling fixture, not to the emergency lamp
+        // (3 m bonus, nearer to the door), and it is the key light of the room once inside.
+        expect(first).toBe("b-main");
+        expect(pool.focusState()).toMatchObject({ roomId: "B", roomKey: "b-main" });
+        // One slot at a time made room: two of the three were fully lit in every frame.
+        expect(mostMoving).toBe(1);
+    });
+
+    it("the same on high, with the corridor still lit behind the viewer", () => {
+        const pool = new FixedLightPool(new THREE.Scene(), HIGH);
+        pool.setAnchors(corridorAndRoom());
+        pool.setFocus("A", [DOOR]);
+        let elapsed = run(pool, 1, { x: 0, z: 0 });
+        let atDoor = null;
+        elapsed = walk(pool, 0, 10.5, 7.2, elapsed, (x) => {
+            if (atDoor === null && x >= DOOR.x) atDoor = litBy(pool, "b-main");
+        });
+        expect(atDoor).toBe(1);
+        expect(pool.getAssignedAnchorIds()).toEqual(expect.arrayContaining(["a2", "a3", "b-main"]));
+    });
+
+    it("a key light is lit keyFadeOutS + fadeS after it was asked for, without waiting for its group's turn", () => {
+        const pool = new FixedLightPool(new THREE.Scene(), LOW);
+        pool.setAnchors(corridorAndRoom());
+        pool.setFocus("A", []);
+        let elapsed = run(pool, 1.01, { x: 4, z: 0 }); // just after an assignment tick
+        expect(pool.getAssignedAnchorIds().sort()).toEqual(["a1", "a2", "a3"]);
+        // The viewer starts to run towards the door, 6 m ahead: an entry, at once.
+        const dt = 1 / 60;
+        let x = 4;
+        let frames = 0;
+        while (litBy(pool, "b-main") < 1 && frames < 120) {
+            x += 7.2 * dt;
+            elapsed += dt;
+            frames += 1;
+            pool.setFocus("A", [DOOR]);
+            pool.update(dt, { x, z: 0 }, elapsed);
+        }
+        // Two frames until the smoothed velocity counts as walking, then 0.08 s out and 0.2 s in.
+        const budget = LIGHT_POOL_TUNING.keyFadeOutS + LIGHT_POOL_TUNING.fadeS + 4 * dt;
+        expect(frames * dt).toBeLessThanOrEqual(budget + 1e-9);
+        expect(LIGHT_POOL_TUNING.keyFadeOutS).toBeLessThan(LIGHT_POOL_TUNING.fadeS);
+        expect(x).toBeLessThan(DOOR.x - 2.2);
+    });
+
+    it("a key light starts while another slot is on its way, but one slot always stays settled (low)", () => {
+        // Third round of measurements: behind an ordinary move (0.2 s out, 0.15 s in) the key
+        // light of the junction came on 0.2 s after the player was through its door.
+        const anchors = [
+            anchor("a1", 0, 0, { roomId: "A", intensity: 12 }), anchor("a2", 2, 0, { roomId: "A", intensity: 12 }),
+            anchor("old", 4, 3, { roomId: "A", intensity: 12 }), anchor("new", 1.5, -1, { roomId: "A", intensity: 0 }),
+            anchor("b-main", 12, 0, { roomId: "B", intensity: 12, range: 14, y: 4.5 }),
+        ];
+        const pool = new FixedLightPool(new THREE.Scene(), LOW);
+        pool.setAnchors(anchors);
+        const door = { roomId: "B", x: 8, z: 0, open: false };
+        let elapsed = run(pool, 1.01, { x: 1, z: 0 });
+        expect(pool.getAssignedAnchorIds().sort()).toEqual(["a1", "a2", "old"]);
+        // An ordinary move starts: "new" comes on nearer than "old" …
+        anchors[3].intensity = 12;
+        const dt = 1 / 60;
+        for (let frame = 0; frame < 30 && litBy(pool, "old") === 1; frame += 1) {
+            elapsed += dt;
+            pool.update(dt, { x: 1, z: 0 }, elapsed);
+        }
+        expect(litBy(pool, "old")).toBeLessThan(1);
+        // … and right then the viewer runs for the door: the key light of room B does not wait.
+        let x = 1;
+        let frames = 0;
+        let fewestSettled = 3;
+        while (litBy(pool, "b-main") < 1 && frames < 120) {
+            x += 7.2 * dt;
+            elapsed += dt;
+            frames += 1;
+            pool.setFocus("A", [door]);
+            pool.update(dt, { x, z: 0 }, elapsed);
+            fewestSettled = Math.min(fewestSettled, pool.getSlotFades().filter((fade) => fade >= LIGHT_POOL_TUNING.transitSettledFade).length);
+        }
+        expect(frames * dt).toBeLessThanOrEqual(LIGHT_POOL_TUNING.keyFadeOutS + LIGHT_POOL_TUNING.fadeS + 4 * dt + 1e-9);
+        expect(x).toBeLessThan(door.x - 2.6);
+        expect(fewestSettled).toBeGreaterThanOrEqual(1);
+    });
+
+    it("an entry needs a viewer who walks towards the door; an open door keeps it, walking away ends it", () => {
+        const pool = new FixedLightPool(new THREE.Scene(), LOW);
+        pool.setAnchors(corridorAndRoom());
+        const open = { ...DOOR, open: true };
+        // Standing 3 m from the door, closed or open: no entry (rooms compete by distance).
+        pool.setFocus("A", [DOOR]);
+        let elapsed = run(pool, 0.5, { x: 7, z: 0 });
+        expect(pool.focusState().entryRooms).toEqual([]);
+        pool.setFocus("A", [open]);
+        elapsed = run(pool, 0.5, { x: 7, z: 0 }, elapsed);
+        expect(pool.focusState().entryRooms).toEqual([]);
+        // Walking towards it: an entry.
+        const dt = 1 / 60;
+        let x = 7;
+        for (let frame = 0; frame < 12; frame += 1) {
+            x += 3 * dt;
+            elapsed += dt;
+            pool.setFocus("A", [open]);
+            pool.update(dt, { x, z: 0 }, elapsed);
+        }
+        expect(pool.focusState()).toMatchObject({ entryRooms: ["B"], entryKeys: ["b-main"] });
+        // Stopping in front of the open door keeps it …
+        pool.setFocus("A", [open]);
+        elapsed = run(pool, 1, { x, z: 0 }, elapsed);
+        expect(pool.focusState().entryRooms).toEqual(["B"]);
+        // … a door that closed again does not …
+        pool.setFocus("A", [DOOR]);
+        elapsed = run(pool, 0.3, { x, z: 0 }, elapsed);
+        expect(pool.focusState().entryRooms).toEqual([]);
+        // … and neither does walking away from an open one.
+        for (let frame = 0; frame < 12; frame += 1) {
+            x += 3 * dt;
+            elapsed += dt;
+            pool.setFocus("A", [open]);
+            pool.update(dt, { x, z: 0 }, elapsed);
+        }
+        expect(pool.focusState().entryRooms).toEqual(["B"]);
+        for (let frame = 0; frame < 30; frame += 1) {
+            x -= 3 * dt;
+            elapsed += dt;
+            pool.setFocus("A", [open]);
+            pool.update(dt, { x, z: 0 }, elapsed);
+        }
+        expect(pool.focusState().entryRooms).toEqual([]);
+        // Doors farther than entryRadiusM are not entries, whatever the speed.
+        expect(LIGHT_POOL_TUNING.entryRadiusM).toBe(7);
+        const far = new FixedLightPool(new THREE.Scene(), LOW);
+        far.setAnchors(corridorAndRoom());
+        let fx = -6;
+        let ft = 0;
+        for (let frame = 0; frame < 30; frame += 1) {
+            fx += 7.2 * dt;
+            ft += dt;
+            far.setFocus("A", [DOOR]);
+            far.update(dt, { x: fx, z: 0 }, ft);
+        }
+        expect(DOOR.x - fx).toBeGreaterThan(LIGHT_POOL_TUNING.entryRadiusM + 1);
+        expect(far.focusState().entryRooms).toEqual([]);
+    });
+
+    it("takes one entry per three static slots, the door nearest to where the viewer is heading", () => {
+        const anchors = [
+            anchor("a1", 0, 0, { roomId: "A" }), anchor("a2", 3, 0, { roomId: "A" }),
+            anchor("b1", 6, -6, { roomId: "B" }), anchor("c1", 7, 4, { roomId: "C" }), anchor("d1", 6, 0, { roomId: "D" }),
+            anchor("e1", -2, 4, { roomId: "E" }),
+        ];
+        // D straight ahead, C and B ahead to the sides, E beside and behind the viewer at the end.
+        const doors = [
+            { roomId: "B", x: 5.5, z: -3.5, open: false }, { roomId: "C", x: 6, z: 2, open: false },
+            { roomId: "D", x: 4, z: 0, open: false }, { roomId: "E", x: -1, z: 2, open: false },
+        ];
+        const heading = (budget) => {
+            const pool = new FixedLightPool(new THREE.Scene(), budget);
+            pool.setAnchors(anchors);
+            const dt = 1 / 60;
+            let x = -3.6;
+            let t = 0;
+            for (let frame = 0; frame < 30; frame += 1) {
+                x += 7.2 * dt;
+                t += dt;
+                pool.setFocus("A", doors);
+                pool.update(dt, { x, z: 0 }, t);
+            }
+            expect(x).toBeCloseTo(0, 6);
+            expect(pool.lookAhead().x).toBeGreaterThan(3.5); // ≈ (3.96, 0)
+            return pool.focusState();
+        };
+        // From the look-ahead point: D 0 m, C 2.9 m, B 3.8 m; E is not ahead (cosine < 0.3).
+        expect(heading(LOW).entryRooms).toEqual(["D"]);
+        expect(heading(HIGH).entryRooms).toEqual(["D", "C"]);
+        expect(heading(HIGH).entryKeys).toEqual(["d1", "c1"]);
+        expect(LIGHT_POOL_TUNING.entryPerSlots).toBe(3);
+    });
+
+    it("keeps a key light until another fixture gives a quarter more light (no flapping)", () => {
+        const anchors = [
+            anchor("left", -4, 0, { roomId: "R", intensity: 10 }), anchor("mid", 0, 0, { roomId: "R", intensity: 10 }),
+            anchor("right", 4, 0, { roomId: "R", intensity: 10 }), anchor("far", 20, 0, { roomId: "R", intensity: 10, range: 30 }),
+        ];
+        const pool = new FixedLightPool(new THREE.Scene(), LOW);
+        pool.setAnchors(anchors);
+        pool.setFocus("R", []);
+        const keys = () => pool.focusState().roomKeys.slice().sort();
+        let elapsed = run(pool, 0.6, { x: -2, z: 0 });
+        expect(keys()).toEqual(["left", "mid"]);
+        // "right" is now nearer than "left", but not by a quarter of the light: the pair stays.
+        elapsed = run(pool, 0.6, { x: 0.3, z: 0 }, elapsed);
+        expect(keys()).toEqual(["left", "mid"]);
+        elapsed = run(pool, 0.6, { x: 1.2, z: 0 }, elapsed);
+        expect(keys()).toEqual(["mid", "right"]);
+        // … and back only as far on the other side.
+        elapsed = run(pool, 0.6, { x: -0.3, z: 0 }, elapsed);
+        expect(keys()).toEqual(["mid", "right"]);
+        expect(LIGHT_POOL_TUNING.keyHysteresis).toBeGreaterThan(1);
+    });
+
+    it("a room without a usable fixture has no key light; without setFocus nothing changes", () => {
+        const anchors = [
+            anchor("a1", 0, 0, { roomId: "A" }),
+            anchor("dead", 12, 0, { roomId: "B", intensity: 0 }),
+            anchor("far-console", 30, 0, { roomId: "B", kind: "console", intensity: 0.3, range: 3 }),
+        ];
+        const pool = new FixedLightPool(new THREE.Scene(), LOW);
+        pool.setAnchors(anchors);
+        run(pool, 0.5);
+        expect(pool.focusState()).toMatchObject({ roomId: null, roomKey: null, entryRooms: [] });
+        pool.setFocus("B", []);
+        run(pool, 0.5, { x: 12, z: 0 }, 0.5);
+        expect(pool.focusState()).toMatchObject({ roomId: "B", roomKey: null });
+        expect(pool.getKeyAnchorIds()).toEqual([]);
+    });
+
+    it("key lights respect the room filter and setFocus copies its arguments without allocating per frame", () => {
+        const pool = new FixedLightPool(new THREE.Scene(), LOW);
+        pool.setAnchors(corridorAndRoom());
+        pool.setRoomFilter(new Set(["A"])); // room B is neither visible nor next door
+        const entries = [{ ...DOOR }];
+        const dt = 1 / 60;
+        let x = 4;
+        let t = 0;
+        for (let frame = 0; frame < 30; frame += 1) {
+            x += 7.2 * dt;
+            t += dt;
+            pool.setFocus("A", entries, 1);
+            pool.update(dt, { x, z: 0 }, t);
+        }
+        expect(pool.focusState()).toMatchObject({ entryRooms: ["B"], entryKeys: [null] });
+        expect(pool.getAssignedRoomIds().every((id) => id === "A")).toBe(true);
+        // The caller's record is reused: changing it later does not change the pool until the next call.
+        entries[0].roomId = "X";
+        pool.update(dt, { x: x + 7.2 * dt, z: 0 }, t + dt);
+        expect(pool.focusState().entryRooms).toEqual(["B"]);
+        // More entries than the pool keeps are ignored, not an error.
+        pool.setFocus("A", Array.from({ length: 20 }, (_, index) => ({ roomId: `r${index}`, x: 40 + index, z: 0, open: true })));
+        pool.setFocus(null, null);
+        pool.update(dt, { x, z: 0 }, t + 2 * dt);
+        expect(pool.focusState().roomId).toBeNull();
+    });
+});
+
+describe("slots move without wasted fades (REN-1, second pass)", () => {
+    const fadeOf = (pool, id) => {
+        const index = pool.getAssignedAnchorIds().indexOf(id);
+        return index < 0 ? null : pool.getSlotFades()[index];
+    };
+
+    it("a slot whose room left the room filter fades out in keyFadeOutS, not in one frame and not in fadeS", () => {
+        const anchors = [anchor("a1", 0, 0, { roomId: "A" }), anchor("b1", 5, 0, { roomId: "B" })];
+        const pool = new FixedLightPool(new THREE.Scene(), DEFAULT_LIGHT_BUDGETS.low);
+        const filter = new Set(["A", "B"]);
+        pool.setRoomFilter(filter);
+        pool.setAnchors([anchors[0], anchors[1], anchor("c1", 6, 0, { roomId: "C" }), anchor("c2", 7, 0, { roomId: "C" }), anchor("c3", 8, 0, { roomId: "C" })]);
+        let elapsed = run(pool, 1.01, { x: 0, z: 0 });
+        expect(fadeOf(pool, "a1")).toBe(1);
+        filter.delete("A");
+        filter.add("C");
+        const dt = 1 / 60;
+        elapsed += dt;
+        pool.update(dt, { x: 0, z: 0 }, elapsed);
+        const first = fadeOf(pool, "a1");
+        expect(first).toBeGreaterThan(0.5); // not gone in one frame
+        expect(first).toBeLessThan(1 - dt / LIGHT_POOL_TUNING.fadeS); // faster than an ordinary fade
+        elapsed = run(pool, LIGHT_POOL_TUNING.keyFadeOutS + dt, { x: 0, z: 0 }, elapsed);
+        expect(pool.getAssignedAnchorIds()).not.toContain("a1");
+    });
+
+    it("assigns at once when the room filter grows (a door opened), not at the next 4 Hz tick", () => {
+        const pool = new FixedLightPool(new THREE.Scene(), DEFAULT_LIGHT_BUDGETS.low);
+        const filter = new Set(["A"]);
+        pool.setRoomFilter(filter);
+        pool.setAnchors([anchor("a1", 0, 0, { roomId: "A" }), anchor("b1", 2, 0, { roomId: "B" })]);
+        let elapsed = run(pool, 1.01, { x: 0, z: 0 });
+        expect(pool.getAssignedAnchorIds().filter(Boolean)).toEqual(["a1"]);
+        filter.add("B");
+        elapsed += 1 / 60;
+        pool.update(1 / 60, { x: 0, z: 0 }, elapsed);
+        // A free slot: the anchor is in it in the very same update.
+        expect(pool.getAssignedAnchorIds()).toContain("b1");
+    });
+
+    it("a move that is already fading out goes on to the better anchor when the selection changes", () => {
+        // Low: slots on n1, n2 and "far"; "new" (better than "far") appears, "far" starts to fade
+        // out; then n2 switches off, which makes "far" one of the best three again.
+        const anchors = [
+            anchor("n1", 0, 0), anchor("n2", 1, 0), anchor("far", 9, 0),
+            anchor("new", 4, 0, { intensity: 0 }),
+        ];
+        const pool = new FixedLightPool(new THREE.Scene(), DEFAULT_LIGHT_BUDGETS.low);
+        const filter = new Set(["room-0"]);
+        pool.setRoomFilter(filter);
+        pool.setAnchors(anchors);
+        const dt = 1 / 60;
+        let elapsed = run(pool, 1.01, { x: 0, z: 0 });
+        expect(pool.getAssignedAnchorIds().sort()).toEqual(["far", "n1", "n2"]);
+        const slotIndex = pool.getAssignedAnchorIds().indexOf("far");
+        anchors[3].intensity = 2;
+        // Until the slot of "far" is half way out (assignment tick, then the fade).
+        for (let frame = 0; frame < 60 && fadeOf(pool, "far") > 0.6; frame += 1) {
+            elapsed += dt;
+            pool.update(dt, { x: 0, z: 0 }, elapsed);
+        }
+        const half = fadeOf(pool, "far");
+        expect(half).toBeGreaterThan(0.3);
+        expect(half).toBeLessThanOrEqual(0.6);
+        // n2 switches off and the assignment runs at once (the room filter changed):
+        // the best three are now n1, new and far.
+        anchors[1].intensity = 0;
+        filter.add("elsewhere");
+        let previous = half;
+        let switchedAt = null;
+        for (let frame = 0; frame < 12 && switchedAt === null; frame += 1) {
+            elapsed += dt;
+            pool.update(dt, { x: 0, z: 0 }, elapsed);
+            if (pool.getAssignedAnchorIds()[slotIndex] === "new") {
+                switchedAt = frame;
+            } else {
+                // The slot keeps fading out: no turn back to full on "far" first.
+                expect(pool.getAssignedAnchorIds()[slotIndex]).toBe("far");
+                expect(pool.getSlotFades()[slotIndex]).toBeLessThan(previous);
+                previous = pool.getSlotFades()[slotIndex];
+            }
+        }
+        expect(switchedAt).not.toBeNull();
+        // "far" is lit again by the slot n2 gave up.
+        elapsed = run(pool, 1, { x: 0, z: 0 }, elapsed);
+        expect(pool.getAssignedAnchorIds().sort()).toEqual(["far", "n1", "new"]);
+        expect(pool.staticLights.filter((light) => light.intensity === 2)).toHaveLength(3);
+    });
+});
+
+// REN-1, second pass: "now and then the screen blinks to black, as if all lights went out at
+// once". A faulty fixture drops to zero for 83–250 ms. Where it was the only lit fixture (small
+// rooms, dark sectors, three slots on low) the whole picture went black with it.
+describe("a faulty fixture never takes the whole picture with it (REN-1)", () => {
+    const KEEP = LIGHT_POOL_TUNING.flickerKeepShare;
+    /** Light the lit slots give at the viewer (0, 0): Σ intensity / distance², as the pool estimates it. */
+    function lightAt(pool, anchors) {
+        const ids = pool.getAssignedAnchorIds();
+        let total = 0;
+        pool.staticLights.forEach((light, index) => {
+            const item = anchors.find((entry) => entry.id === ids[index]);
+            if (!item) return;
+            const d2 = item.x * item.x + item.z * item.z + (item.y - LIGHT_POOL_TUNING.viewerEyeM) ** 2;
+            total += light.intensity / Math.max(d2, LIGHT_POOL_TUNING.keyNearM ** 2);
+        });
+        return total;
+    }
+    /** A pool whose faulty fixtures are fully out (factor 0) or fully on (factor 1) on demand. */
+    function poolWith(anchors, budget = LOW) {
+        const state = { factor: 1 };
+        const pool = new FixedLightPool(new THREE.Scene(), budget, { flickerFactor: (kind) => (kind === "none" ? 1 : state.factor) });
+        pool.setAnchors(anchors);
+        return { pool, state };
+    }
+
+    it("the only fixture of a room dips to flickerKeepShare of its light, not to zero", () => {
+        const anchors = [anchor("f", 2, 0, { flicker: "faulty", intensity: 10 })];
+        const { pool, state } = poolWith(anchors);
+        let elapsed = run(pool, 1);
+        expect(pool.staticLights[0].intensity).toBeCloseTo(10);
+        expect(pool.flickerFloor).toBeCloseTo(KEEP);
+        state.factor = 0; // the outage of the pattern
+        elapsed = run(pool, 0.3, { x: 0, z: 0 }, elapsed);
+        expect(pool.staticLights[0].intensity).toBeCloseTo(10 * KEEP);
+        state.factor = 0.5;
+        run(pool, 1 / 60, { x: 0, z: 0 }, elapsed);
+        expect(pool.staticLights[0].intensity).toBeCloseTo(10 * (KEEP + (1 - KEEP) * 0.5));
+        expect(pool.stats().flickerFloor).toBeCloseTo(KEEP);
+        expect(KEEP).toBeGreaterThanOrEqual(0.7);
+    });
+
+    it("two faulty fixtures that are the only light keep that share together, even when both are out", () => {
+        const anchors = [anchor("f1", 2, 0, { flicker: "faulty", intensity: 10 }), anchor("f2", -3, 0, { flicker: "faulty", intensity: 10 })];
+        const { pool, state } = poolWith(anchors);
+        let elapsed = run(pool, 1);
+        const full = lightAt(pool, anchors);
+        state.factor = 0;
+        run(pool, 0.3, { x: 0, z: 0 }, elapsed);
+        expect(lightAt(pool, anchors) / full).toBeCloseTo(KEEP, 2);
+    });
+
+    it("among steady fixtures a faulty one still goes fully dark (the flicker stays local)", () => {
+        // The faulty fixture gives less than 1 − keep of the light at the viewer.
+        const anchors = [
+            anchor("s1", 1, 0, { intensity: 10 }), anchor("s2", -1, 0, { intensity: 10 }),
+            anchor("f", 6, 0, { flicker: "faulty", intensity: 10 }),
+        ];
+        const { pool, state } = poolWith(anchors);
+        let elapsed = run(pool, 1);
+        const full = lightAt(pool, anchors);
+        expect(pool.flickerFloor).toBe(0);
+        state.factor = 0;
+        run(pool, 0.3, { x: 0, z: 0 }, elapsed);
+        const faulty = pool.staticLights[pool.getAssignedAnchorIds().indexOf("f")];
+        expect(faulty.intensity).toBe(0);
+        expect(lightAt(pool, anchors) / full).toBeGreaterThan(KEEP);
+    });
+
+    it("in between the floor is just high enough to keep the share: never below it for any mix", () => {
+        for (const [steadyPower, faultyX] of [[10, 1.5], [4, 1.5], [10, 3], [1, 2], [20, 5]]) {
+            const anchors = [
+                anchor("s", -2, 0, { intensity: steadyPower }),
+                anchor("f", faultyX, 0, { flicker: "faulty", intensity: 10 }),
+            ];
+            const { pool, state } = poolWith(anchors);
+            let elapsed = run(pool, 1);
+            const full = lightAt(pool, anchors);
+            state.factor = 0;
+            run(pool, 0.5, { x: 0, z: 0 }, elapsed);
+            const kept = lightAt(pool, anchors) / full;
+            expect(kept, `steady ${steadyPower}, faulty at ${faultyX} m`).toBeGreaterThanOrEqual(KEEP - 0.01);
+            // … and no shallower than needed: either full depth or exactly the share.
+            if (pool.flickerFloor > 0) expect(kept).toBeCloseTo(KEEP, 2);
+        }
+    });
+
+    it("slow patterns (pulse, alarm) keep their designed depth; a steady fixture out of range does not count", () => {
+        const pulse = [anchor("p", 2, 0, { flicker: "pulse", intensity: 10 })];
+        const a = poolWith(pulse);
+        let elapsed = run(a.pool, 1);
+        a.state.factor = 0.25;
+        run(a.pool, 0.1, { x: 0, z: 0 }, elapsed);
+        expect(a.pool.staticLights[0].intensity).toBeCloseTo(2.5);
+        expect(a.pool.flickerFloor).toBe(0);
+        // A steady fixture 20 m away with a range of 8 m gives the viewer nothing.
+        const anchors = [anchor("f", 2, 0, { flicker: "faulty", intensity: 10 }), anchor("s-far", 20, 0, { intensity: 50, range: 8 })];
+        const b = poolWith(anchors);
+        elapsed = run(b.pool, 1);
+        expect(b.pool.flickerFloor).toBeCloseTo(KEEP);
+    });
+
+    it("rises fast and falls slowly: it is there before the next outage on the way into a faulty room", () => {
+        expect(LIGHT_POOL_TUNING.flickerFloorRateUp).toBeGreaterThan(LIGHT_POOL_TUNING.flickerFloorRateDown * 4);
+        // A strong steady fixture near x = 0, a faulty one at x = 12, each out of the other's reach.
+        const anchors = [anchor("s", 0, 0, { intensity: 40, range: 7 }), anchor("f", 12, 0, { flicker: "faulty", intensity: 10, range: 7 })];
+        const { pool, state } = poolWith(anchors);
+        let elapsed = run(pool, 1, { x: 5, z: 0 });
+        expect(pool.flickerFloor).toBe(0);
+        // Running at 7.2 m/s into the reach of the faulty one only.
+        const dt = 1 / 60;
+        let x = 5;
+        while (x < 9) {
+            x += 7.2 * dt;
+            elapsed += dt;
+            pool.update(dt, { x, z: 0 }, elapsed);
+        }
+        // 0.1 s after the steady fixture fell out of reach (x = 7) the floor is nearly up.
+        expect(pool.flickerFloor).toBeGreaterThan(KEEP * 0.9);
+        state.factor = 0;
+        pool.update(dt, { x, z: 0 }, elapsed + dt);
+        expect(pool.staticLights[pool.getAssignedAnchorIds().indexOf("f")].intensity).toBeGreaterThan(10 * KEEP * 0.9);
+    });
+
+    it("a steady fixture of another room than the viewer's counts only a third (it lights its own room)", () => {
+        // In a doorway: the steady lamp of the room behind, the faulty one of the room ahead.
+        const anchors = [anchor("behind", -2, 0, { roomId: "A", intensity: 10 }), anchor("ahead", 2, 0, { roomId: "B", flicker: "faulty", intensity: 10 })];
+        const plain = poolWith(anchors);
+        run(plain.pool, 1);
+        // Without a focus both count alike: share 0.5 → floor 1 − 0.28 / 0.5.
+        expect(plain.pool.flickerFloor).toBeCloseTo(1 - (1 - KEEP) / 0.5, 5);
+        const focused = poolWith(anchors);
+        focused.pool.setFocus("B", []);
+        run(focused.pool, 1);
+        const share = 1 / (1 + LIGHT_POOL_TUNING.otherRoomShare);
+        expect(focused.pool.flickerFloor).toBeCloseTo(1 - (1 - KEEP) / share, 5);
+        expect(focused.pool.flickerFloor).toBeGreaterThan(plain.pool.flickerFloor);
+    });
+
+    it("the floor follows the viewer smoothly (no step when a steady light comes into reach)", () => {
+        const anchors = [anchor("f", 0, 0, { flicker: "faulty", intensity: 10 }), anchor("s", 12, 0, { intensity: 40, range: 9 })];
+        const { pool } = poolWith(anchors);
+        let elapsed = run(pool, 1, { x: 0, z: 0 });
+        expect(pool.flickerFloor).toBeCloseTo(KEEP);
+        // One step to a place where the steady fixture dominates: the floor moves, but not at once.
+        elapsed += 1 / 60;
+        pool.update(1 / 60, { x: 2, z: 0 }, elapsed);
+        pool.update(1 / 60, { x: 4, z: 0 }, elapsed + 1 / 60);
+        pool.update(1 / 60, { x: 6, z: 0 }, elapsed + 2 / 60);
+        const during = pool.flickerFloor;
+        expect(during).toBeLessThan(KEEP);
+        expect(during).toBeGreaterThan(0.3);
+        run(pool, 1.5, { x: 10, z: 0 }, elapsed + 2 / 60);
+        expect(pool.flickerFloor).toBeLessThan(0.02);
     });
 });
 

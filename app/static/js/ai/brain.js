@@ -42,6 +42,7 @@ import {
     markVisited,
     onDamaged as senseDamaged,
     rememberSighting,
+    sensePresence,
     setAwarenessFloor,
     updateAwareness,
 } from "./senses.js";
@@ -135,6 +136,10 @@ export function createBrainState() {
         routeIndex: 0,
         routePending: false,
         patrolFailed: false,
+        patrolMisses: 0, // legs in a row whose stop was out of reach
+        patrolCutVersion: -1, // graph version at which the whole route was out of reach (−1 = not cut)
+        patrolAtX: NaN, // where it last arrived at a stop
+        patrolAtZ: NaN,
         patrolStop: false,
         stopUntil: 0,
         legVent: false,
@@ -150,6 +155,14 @@ export function createBrainState() {
         // investigate
         inv: { valid: false, x: 0, z: 0, node: -1, t: -Infinity, kind: "" },
         lastStimulusT: -Infinity,
+        invX: 0, // where the investigator last made headway (it moved investigateProgress m), and when
+        invZ: 0,
+        invMovedAt: 0,
+        // a point given up as out of reach for this body: stimuli around it do not restart the
+        // investigation until deadUntil (the searcher walks its round instead of standing there)
+        deadX: 0,
+        deadZ: 0,
+        deadUntil: -Infinity,
         // search
         searchRaw: new Int32Array(TACTICS.searchMax),
         searchPts: new Int32Array(TACTICS.searchMax),
@@ -168,6 +181,13 @@ export function createBrainState() {
         feintAt: 0,
         sprintLeft: 0,
         sprintCooldown: 0,
+        // ranged engage: the chosen back-off point and how long the player has stood inside
+        // the attack's minimum range (ai/types/common.js)
+        backX: 0,
+        backZ: 0,
+        backUntil: -Infinity,
+        backOk: true,
+        crowdedT: 0,
         // flank
         flankPath: new Int32Array(32),
         flankLen: 0,
@@ -196,6 +216,8 @@ export function createBrainState() {
         packCallAt: -Infinity,
         glimpse: { valid: false, x: 0, z: 0, t: -Infinity, node: -1 },
         hunt: false,
+        // a boss that met the player fights to the end: it never goes calm again (hotfix AI-3)
+        fight: false,
     };
 }
 
@@ -232,6 +254,7 @@ export function createBrainAgent(opts = {}) {
         aiState: AI_STATES.IDLE,
         awareness: 0,
         alertTimer: 0,
+        presence: 0, // proximity sense input (0–1), filled by the runtime every frame
         intent: createIntent(),
         brain: createBrainState(),
     };
@@ -241,9 +264,11 @@ export function createBrainAgent(opts = {}) {
 
 const STIM = { valid: false, x: 0, z: 0, node: -1, t: -Infinity, kind: "" };
 const EXACT = { x: 0, z: 0, node: -1 };
+const PREDICTED = { x: 0, z: 0 };
 const AWARENESS_OPTS = { grace: false, loseSightSeconds: P.loseSightSeconds };
 const HEAR_OPTS = { rng: null, graph: null, gainMult: 1, enabled: true, grace: false };
 const DAMAGE_OPTS = { enabled: true, grace: false };
+const PRESENCE_OPTS = { enabled: true, grace: false, scale: 1, loseSightSeconds: P.loseSightSeconds };
 const SEARCH_OPTS = { memory: null, now: 0, dirX: 0, dirZ: 0, radius: TACTICS.searchRadius, max: TACTICS.searchMax, sizeClass: 0, canVent: false };
 const TACTIC_OPTS = { sizeClass: 0, canVent: false, presserNode: -1, playerNode: -1, playerRoom: -1, radius: 20 };
 const PATROL_OPTS = { radius: BRAIN.patrolRadius, minRooms: BRAIN.patrolRoomsMin, maxRooms: BRAIN.patrolRoomsMax, sizeClass: 0, canVent: false };
@@ -285,6 +310,16 @@ function lookAt(intent, x, z, y = 1) {
 function lookAtPlayer(intent, ctx) {
     const player = ctx.player;
     if (player) lookAt(intent, player.x, player.z, player.y ?? 1.5);
+}
+
+/**
+ * Size class the agent's routes are planned with: the runtime's navClass (a big body on a
+ * station of 2 m doors plans one class down, level-adapter.navSizeClass), else its own.
+ * The tactics (wander, patrol, search, retreat, flank) must ask for the same class as the
+ * path service, or a ram finds no wander target at all and stands for good (hotfix AI-2).
+ */
+function planClass(agent) {
+    return agent.navClass ?? agent.sizeClass ?? 0;
 }
 
 function roomOf(graph, node) {
@@ -424,6 +459,15 @@ export function newestStimulus(agent, out = STIM) {
     return out;
 }
 
+/** The stimulus lies at the spot the agent has just given up as out of reach. */
+function deadSpot(agent, stim, now) {
+    const b = agent.brain;
+    if (!(now < b.deadUntil)) return false;
+    const dx = stim.x - b.deadX;
+    const dz = stim.z - b.deadZ;
+    return dx * dx + dz * dz <= BRAIN.unreachableRadius * BRAIN.unreachableRadius;
+}
+
 function setStim(out, x, z, node, t, kind) {
     out.valid = true;
     out.x = x;
@@ -433,24 +477,53 @@ function setStim(out, x, z, node, t, kind) {
     out.kind = kind;
 }
 
-function hasNewStimulus(agent) {
+function hasNewStimulus(agent, now = Infinity) {
     const stim = newestStimulus(agent);
-    return stim.valid && stim.t > agent.brain.lastStimulusT + 1e-9;
+    if (!stim.valid || !(stim.t > agent.brain.lastStimulusT + 1e-9)) return false;
+    const b = agent.brain;
+    if (now < b.deadUntil) {
+        // more of the same from a spot this body cannot get to (hotfix AI-2)
+        const dx = stim.x - b.deadX;
+        const dz = stim.z - b.deadZ;
+        if (dx * dx + dz * dz <= BRAIN.unreachableRadius * BRAIN.unreachableRadius) return false;
+    }
+    return true;
 }
 
-/** Investigation point of a stimulus: LKP gets the 1.5 s prediction, everything is projected on the graph. */
+/**
+ * Where the player is expected after losing sight: lkp + lkpVel × 1.5 s, cut where the
+ * straight run would hit a wall or a prop (v7 walk grid) → out { x, z }.
+ */
+function predictLkp(agent, ctx, out) {
+    const memory = agent.memory;
+    const x = memory.lkp.x + memory.lkpVel.x * BRAIN.chasePredictSeconds;
+    const z = memory.lkp.z + memory.lkpVel.z * BRAIN.chasePredictSeconds;
+    if (ctx.graph) ctx.graph.walkRay(memory.lkp.x, memory.lkp.z, x, z, out);
+    else {
+        out.x = x;
+        out.z = z;
+    }
+    return out;
+}
+
+/**
+ * Investigation point of a stimulus: LKP gets the 1.5 s prediction. On the open floor of the
+ * v7 walk grid the point itself is the goal (the runtime walks the last leg around the props);
+ * elsewhere it is projected on the nearest graph node.
+ */
 function resolveStimulus(agent, ctx, stim, out) {
     const graph = ctx.graph;
     let x = stim.x;
     let z = stim.z;
     let node = stim.node;
     if (stim.kind === "lkp") {
-        x += agent.memory.lkpVel.x * BRAIN.chasePredictSeconds;
-        z += agent.memory.lkpVel.z * BRAIN.chasePredictSeconds;
+        predictLkp(agent, ctx, PREDICTED);
+        x = PREDICTED.x;
+        z = PREDICTED.z;
         node = -1;
     }
-    if (node < 0 && graph) node = graph.nearestNode(x, z);
-    if (node >= 0 && graph && stim.kind !== "heard") {
+    if (node < 0 && graph) node = graph.nodeAt(x, z);
+    if (node >= 0 && graph && stim.kind !== "heard" && !graph.floorAt(x, z)) {
         x = graph.x[node];
         z = graph.z[node];
     }
@@ -500,7 +573,7 @@ function flankAvailable(agent, ctx) {
     if (fresh) return b.flankValid;
     if (!budgetAstar(ctx)) return b.flankValid && b.flankPlayerNode === player.node;
     const presser = ctx.squads?.presserOf?.(agent.squadId) ?? -1;
-    TACTIC_OPTS.sizeClass = agent.sizeClass ?? 0;
+    TACTIC_OPTS.sizeClass = planClass(agent);
     TACTIC_OPTS.canVent = Boolean(agent.profile.canVent);
     TACTIC_OPTS.presserNode = presser >= 0 && presser !== agent.id && ctx.nodeOfAgent ? ctx.nodeOfAgent(presser) : agent.navNode;
     if (TACTIC_OPTS.presserNode < 0) TACTIC_OPTS.presserNode = agent.navNode;
@@ -545,7 +618,7 @@ function wantsRetreat(agent, ctx) {
     if (!ctx.tactics || !player || agent.navNode < 0 || player.node < 0) return false;
     if (ctx.now < b.retreatTryAt || !budgetDijkstra(ctx)) return false;
     b.retreatTryAt = ctx.now + 1;
-    TACTIC_OPTS.sizeClass = agent.sizeClass ?? 0;
+    TACTIC_OPTS.sizeClass = planClass(agent);
     TACTIC_OPTS.canVent = Boolean(profile.canVent);
     TACTIC_OPTS.playerNode = player.node;
     TACTIC_OPTS.playerRoom = player.room ?? roomOf(ctx.graph, player.node);
@@ -602,6 +675,9 @@ export function selectTransition(agent, ctx) {
         return S.CHASE;
     }
     if (current === S.AMBUSH && !ctx.grace && ambushTriggered(agent, ctx)) return S.ENGAGE;
+    // A boss never gives up the fight it started (hotfix AI-3): out of sight it keeps after
+    // the player along the graph (ChaseState) instead of investigating and going calm.
+    if (b.fight && !ctx.grace) return S.CHASE;
     // A flank route leaves the line of sight by design: keep going while the squad still knows where the player is.
     if (current === S.FLANK && b.flankValid && b.flankLen >= 2 && (lostRecently(agent, now) || squadTarget(agent, ctx))) {
         return null;
@@ -616,12 +692,12 @@ export function selectTransition(agent, ctx) {
     if (current === S.AMBUSH) return null;
     // 7
     if (current === S.SEARCH) {
-        if (!hasNewStimulus(agent)) return null;
+        if (!hasNewStimulus(agent, now)) return null;
         b.reenter = true;
         return S.INVESTIGATE;
     }
     if (current === S.INVESTIGATE) return null;
-    if (p.awareness >= P.alert && newestStimulus(agent).valid) return S.INVESTIGATE;
+    if (p.awareness >= P.alert && newestStimulus(agent).valid && !deadSpot(agent, STIM, now)) return S.INVESTIGATE;
     // 8 (hysteresis: back to calm only below 0.22 and after 2.5 s)
     if (current === S.SUSPICIOUS) {
         if (p.awareness >= BRAIN.suspiciousExit || b.stateTime < BRAIN.suspiciousMinSeconds) return null;
@@ -735,7 +811,7 @@ function computePatrolRoute(agent, ctx) {
         b.routePending = true;
         return;
     }
-    PATROL_OPTS.sizeClass = agent.sizeClass ?? 0;
+    PATROL_OPTS.sizeClass = planClass(agent);
     b.routeLen = ctx.tactics.patrolRoute(b.homeNode, agent.rng, PATROL_OPTS, b.route);
     b.routePending = false;
     b.patrolFailed = b.routeLen < 2;
@@ -776,6 +852,15 @@ const PatrolState = {
             }
             b.routeIndex = nearestRouteIndex(agent, graph);
         }
+        if (b.patrolCutVersion >= 0) {
+            // the route is cut off (see below): idle while the graph stays as it is
+            if ((graph.navVersion ?? 0) === b.patrolCutVersion) {
+                noMove(intent);
+                b.nextIdleSeconds = randRange(agent.rng, BRAIN.idleMin, BRAIN.idleMax);
+                return S.IDLE;
+            }
+            b.patrolCutVersion = -1;
+        }
         b.legT += dt;
         if (b.patrolStop) {
             noMove(intent);
@@ -796,10 +881,25 @@ const PatrolState = {
         intent.canVent = b.legVent;
         if (distTo(agent, graph.x[node], graph.z[node]) <= BRAIN.arrive) {
             b.patrolStop = true;
+            // a stop it walked to (not the one it has been standing at all along) clears the misses
+            if (!(distTo(agent, b.patrolAtX, b.patrolAtZ) <= 2)) b.patrolMisses = 0;
+            b.patrolAtX = agent.pos.x;
+            b.patrolAtZ = agent.pos.z;
             b.stopUntil = ctx.now + randRange(agent.rng, BRAIN.patrolStopMin, BRAIN.patrolStopMax);
         } else if (pathUnreachable(agent, ctx)) {
             b.routeIndex = (b.routeIndex + 1) % b.routeLen;
             b.legT = 0;
+            b.patrolMisses += 1;
+            if (b.patrolMisses >= b.routeLen) {
+                // Every stop of the route is out of reach (a door locked behind the patroller: the
+                // sealed arena). It used to try them in turn for ever, standing in its walk. It
+                // rests until the graph changes (the door unlocks), then the route goes on.
+                b.patrolMisses = 0;
+                b.patrolCutVersion = graph.navVersion ?? 0;
+                noMove(intent);
+                b.nextIdleSeconds = randRange(agent.rng, BRAIN.idleMin, BRAIN.idleMax);
+                return S.IDLE;
+            }
         }
         return null;
     },
@@ -815,7 +915,7 @@ function pickWanderTarget(agent, ctx) {
         b.wanderNode = -2; // pending
         return;
     }
-    TACTIC_OPTS.sizeClass = agent.sizeClass ?? 0;
+    TACTIC_OPTS.sizeClass = planClass(agent);
     TACTIC_OPTS.canVent = false;
     TACTIC_OPTS.radius = b.wanderRadius > 0 ? b.wanderRadius : BRAIN.wanderRadius;
     b.wanderNode = ctx.tactics.wanderTarget(b.homeNode, agent.rng, TACTIC_OPTS);
@@ -958,6 +1058,9 @@ const InvestigateState = {
         else b.inv.valid = false;
         b.lastStimulusT = stim.valid ? stim.t : b.lastStimulusT;
         b.legT = 0;
+        b.invX = agent.pos.x;
+        b.invZ = agent.pos.z;
+        b.invMovedAt = ctx.now;
         const from = b.prevSub;
         if (stim.kind === "heard" && (from === S.SUSPICIOUS || CALM_SUBSTATES.includes(from))) {
             ctx.hooks?.onAlerted?.(agent, "noise");
@@ -974,11 +1077,26 @@ const InvestigateState = {
             if (moved || stim.t - b.lastStimulusT > 0.5) {
                 resolveStimulus(agent, ctx, stim, b.inv);
                 b.lastStimulusT = stim.t;
+                if (moved) b.invMovedAt = ctx.now;
             }
         }
         if (!b.inv.valid) return S.SEARCH;
-        if (distTo(agent, b.inv.x, b.inv.z) <= BRAIN.investigateArrive) return S.SEARCH;
+        const left = distTo(agent, b.inv.x, b.inv.z);
+        if (left <= BRAIN.investigateArrive) return S.SEARCH;
         if (b.stateTime > BRAIN.investigateTimeout || pathUnreachable(agent, ctx)) return S.SEARCH;
+        // Standing on the way (the point lies behind a gap too narrow for this body and the
+        // agent is as close as it gets, or it is pinned): give the spot up for a while and
+        // search around instead of standing in front of it (hotfix AI-2).
+        if (distTo(agent, b.invX, b.invZ) > BRAIN.investigateProgress) {
+            b.invX = agent.pos.x;
+            b.invZ = agent.pos.z;
+            b.invMovedAt = ctx.now;
+        } else if (ctx.now - b.invMovedAt > BRAIN.investigateStallSeconds) {
+            b.deadX = b.inv.x;
+            b.deadZ = b.inv.z;
+            b.deadUntil = ctx.now + BRAIN.unreachableSeconds;
+            return S.SEARCH;
+        }
         intent.move = b.inv.node >= 0 ? MOVE.PATH : MOVE.DIRECT;
         setGoalPoint(intent, b.inv.x, b.inv.z, b.inv.node);
         if (p.awareness >= BRAIN.investigateRunAwareness || b.hunt) {
@@ -1008,7 +1126,7 @@ function computeSearchPoints(agent, ctx) {
     SEARCH_OPTS.now = ctx.now;
     SEARCH_OPTS.dirX = fromLkp ? agent.memory.lkpVel.x : 0;
     SEARCH_OPTS.dirZ = fromLkp ? agent.memory.lkpVel.z : 0;
-    SEARCH_OPTS.sizeClass = agent.sizeClass ?? 0;
+    SEARCH_OPTS.sizeClass = planClass(agent);
     SEARCH_OPTS.canVent = false;
     const found = ctx.tactics.searchPoints(lkpNode, SEARCH_OPTS, b.searchRaw);
     SEARCH_OPTS.memory = null;
@@ -1021,6 +1139,15 @@ function computeSearchPoints(agent, ctx) {
     }
     b.searchCount = count;
     b.searchPending = false;
+}
+
+/** A node to stroll to while searching with no search point left (≤ 10 m by graph), −1 = none. */
+function searchStroll(agent, ctx) {
+    if (!ctx.tactics || agent.navNode < 0 || !budgetDijkstra(ctx)) return -1;
+    TACTIC_OPTS.sizeClass = planClass(agent);
+    TACTIC_OPTS.canVent = false;
+    TACTIC_OPTS.radius = BRAIN.searchStrollRadius;
+    return ctx.tactics.wanderTarget(agent.navNode, agent.rng, TACTIC_OPTS);
 }
 
 function finishSearch(agent, ctx) {
@@ -1063,7 +1190,18 @@ const SearchState = {
             if (b.searchLookT >= BRAIN.searchLookSeconds) {
                 markVisited(agent.memory, roomOf(ctx.graph, agent.navNode), ctx.now);
                 if (b.searchCount === 0 && !b.searchPending) {
-                    // Nothing left for us (squad mates took the points): keep looking around.
+                    // Nothing left for us (squad mates took the points): walk on to a spot
+                    // nearby and look there (hotfix AI-2: a searcher keeps moving); without
+                    // one, another look around.
+                    const stroll = searchStroll(agent, ctx);
+                    if (stroll >= 0) {
+                        b.searchPts[0] = stroll;
+                        b.searchCount = 1;
+                        b.searchIndex = 0;
+                        b.searchLooking = false;
+                        b.legT = 0;
+                        return null;
+                    }
                     b.searchLookT = 0;
                     b.searchBase = wrapAngle(b.searchBase + Math.PI / 2);
                     return null;
@@ -1157,6 +1295,17 @@ const ChaseState = {
             lookAtPlayer(intent, ctx);
             return null;
         }
+        if (b.fight && player) {
+            // A boss in its fight tracks the player itself (hotfix AI-3): the flow field to the
+            // player's node through every corridor and door its body fits, a straight line
+            // when the way is clear; where it cannot follow it waits at the nearest spot.
+            intent.move = MOVE.FLOW;
+            setGoalPoint(intent, player.x, player.z, player.node ?? -1);
+            intent.gait = GAIT.RUN;
+            intent.faceMode = FACE.VELOCITY;
+            lookAtPlayer(intent, ctx);
+            return null;
+        }
         // Lost sight (< loseSightSeconds): head for lkp + lkpVel × 1.5 s on the graph, not the
         // real player; a fresher shared squad target (pack hunting) wins over the own sighting.
         const memory = agent.memory;
@@ -1164,10 +1313,12 @@ const ChaseState = {
         if (shared) adoptSquadTarget(agent, shared, ctx.now);
         if (b.chaseT !== memory.lkp.t) {
             b.chaseT = memory.lkp.t;
-            b.chaseX = memory.lkp.x + memory.lkpVel.x * BRAIN.chasePredictSeconds;
-            b.chaseZ = memory.lkp.z + memory.lkpVel.z * BRAIN.chasePredictSeconds;
-            b.chaseNode = ctx.graph ? ctx.graph.nearestNode(b.chaseX, b.chaseZ) : -1;
-            if (b.chaseNode >= 0) {
+            predictLkp(agent, ctx, PREDICTED);
+            b.chaseX = PREDICTED.x;
+            b.chaseZ = PREDICTED.z;
+            b.chaseNode = ctx.graph ? ctx.graph.nodeAt(b.chaseX, b.chaseZ) : -1;
+            // off the walk grid (or without one): the graph node stands in for the point
+            if (b.chaseNode >= 0 && !ctx.graph.floorAt(b.chaseX, b.chaseZ)) {
                 b.chaseX = ctx.graph.x[b.chaseNode];
                 b.chaseZ = ctx.graph.z[b.chaseNode];
             }
@@ -1300,7 +1451,7 @@ const RetreatState = {
             // The player caught up: look for a new way out, or turn and fight.
             const caughtUp = distTo(agent, player.x, player.z) < TACTICS.retreatNearPlayer + 3;
             if (caughtUp && budgetDijkstra(ctx)) {
-                TACTIC_OPTS.sizeClass = agent.sizeClass ?? 0;
+                TACTIC_OPTS.sizeClass = planClass(agent);
                 TACTIC_OPTS.canVent = Boolean(agent.profile.canVent);
                 TACTIC_OPTS.playerNode = player.node;
                 TACTIC_OPTS.playerRoom = player.room ?? roomOf(graph, player.node);
@@ -1345,7 +1496,7 @@ const RecoverState = {
         if (!alerted && !healed && b.stateTime < BRAIN.recoverMaxSeconds) return null;
         b.ambushNode = agent.navNode;
         if (ctx.tactics && agent.navNode >= 0 && budgetDijkstra(ctx)) {
-            TACTIC_OPTS.sizeClass = agent.sizeClass ?? 0;
+            TACTIC_OPTS.sizeClass = planClass(agent);
             TACTIC_OPTS.canVent = false;
             TACTIC_OPTS.radius = TACTICS.ambushRadius;
             const spot = ctx.tactics.ambushSpot(agent.navNode, TACTIC_OPTS);
@@ -1469,7 +1620,7 @@ export class Brain {
             heard.z = opts.investigate.z;
             heard.kind = "noise";
             heard.t = ctx.now;
-            heard.node = ctx.graph ? ctx.graph.nearestNode(heard.x, heard.z) : -1;
+            heard.node = ctx.graph ? ctx.graph.nodeAt(heard.x, heard.z) : -1;
             p.awareness = Math.max(p.awareness, P.alert + 0.05);
             p.lastStimulusAt = ctx.now;
             initial = S.INVESTIGATE;
@@ -1504,7 +1655,17 @@ export class Brain {
         b.stateTime += dt;
         AWARENESS_OPTS.grace = Boolean(ctx.grace);
         AWARENESS_OPTS.loseSightSeconds = agent.senses?.loseSightSeconds ?? P.loseSightSeconds;
+        if (agent.aiSub !== S.DYING && agent.presence > 0 && ctx.player) {
+            // proximity sense (hotfix AI-2): the runtime fills agent.presence (0–1) every frame
+            PRESENCE_OPTS.enabled = ctx.perceptionEnabled !== false;
+            PRESENCE_OPTS.grace = Boolean(ctx.grace);
+            PRESENCE_OPTS.scale = hearingScale(agent);
+            PRESENCE_OPTS.loseSightSeconds = AWARENESS_OPTS.loseSightSeconds;
+            sensePresence(p, agent.memory, agent.presence, dt, ctx.now, ctx.player.x, ctx.player.z, ctx.player.node ?? -1, PRESENCE_OPTS);
+        }
         if (agent.aiSub !== S.DYING) updateAwareness(p, dt, ctx.now, AWARENESS_OPTS);
+        // a boss in its fight stays one glimpse from full awareness
+        if (b.fight && !ctx.grace && p.awareness < HEARING.awarenessCap) p.awareness = HEARING.awarenessCap;
         agent.awareness = p.awareness;
         this._observe(agent, ctx);
 
@@ -1541,6 +1702,8 @@ export class Brain {
         const combat = p.inCombat && !ctx.grace;
         if (combat && !b.wasCombat) this._onContact(agent, ctx);
         b.wasCombat = combat;
+        // A boss that met the player (saw it, or its pack did) fights to the end (hotfix AI-3).
+        if (agent.profile.boss && !b.fight && !ctx.grace && (combat || squadTarget(agent, ctx) !== null)) b.fight = true;
     }
 
     /** Entering COMBAT: share the target with the squad, pack call with the exact position (doc 03, 8.6). */
@@ -1618,6 +1781,8 @@ export class Brain {
         DAMAGE_OPTS.grace = Boolean(ctx.grace);
         senseDamaged(agent.perception, agent.memory, fromX, fromZ, ctx.now, agent.rng, DAMAGE_OPTS);
         agent.awareness = agent.perception.awareness;
+        // shooting a boss starts its fight wherever it stands (hotfix AI-3)
+        if (agent.profile.boss && DAMAGE_OPTS.enabled && !DAMAGE_OPTS.grace) agent.brain.fight = true;
     }
 
     /**
@@ -1631,7 +1796,7 @@ export class Brain {
         const magnitude = BRAIN.huntError * Math.sqrt(nextRandom(agent.rng));
         let x = player.x + Math.sin(angle) * magnitude;
         let z = player.z + Math.cos(angle) * magnitude;
-        const node = ctx.graph ? ctx.graph.nearestNode(x, z) : -1;
+        const node = ctx.graph ? ctx.graph.nodeAt(x, z) : -1;
         if (node >= 0) {
             x = ctx.graph.x[node];
             z = ctx.graph.z[node];

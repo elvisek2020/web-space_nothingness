@@ -2,7 +2,9 @@
 // directions, toMinimap / clampToEdge, exploration (fog of war, knowAll, monotonic
 // revealed ratio, visited ids), reveal through doors (closed doors reveal nothing,
 // corridor passages up to depth 2), the room raster of the walk grid, the route to the
-// objective and the minimap LevelSystem in Node (no DOM: model only).
+// objective and the minimap LevelSystem in Node (no DOM: model only). MAP-1: the sensor
+// mask (contacts only in revealed rooms; the terminal's plan reveals none), the enemy
+// markers of the station map and the corner redraw in the frame of a reveal (fake canvas).
 import * as THREE from "three";
 import { describe, expect, it } from "vitest";
 import { LEVEL_CONFIGS } from "../../app/static/js/config.js";
@@ -12,6 +14,7 @@ import {
     buildRoomRaster,
     clampToEdge,
     createNodeLocator,
+    createSensorMask,
     ExplorationModel,
     MINIMAP_RULES,
     revealCandidates,
@@ -23,7 +26,7 @@ import {
     toMinimap,
     zoneOf,
 } from "../../app/static/js/ui/minimap-model.js";
-import { createMinimapProvider, createMinimapSystem, MINIMAP_SYSTEM_ORDER } from "../../app/static/js/ui/minimap.js";
+import { createMinimapProvider, createMinimapSystem, MAP_LEGEND, MINIMAP_SYSTEM_ORDER } from "../../app/static/js/ui/minimap.js";
 import { DOOR_STATE, WALK_CELL } from "../../app/static/js/world/contract.js";
 import { generateStation } from "../../app/static/js/world/generator/index.js";
 import { installWorld, WORLD_SYSTEM_ORDER } from "../../app/static/js/world/install.js";
@@ -315,6 +318,126 @@ describe("buildRoomRaster", () => {
     });
 });
 
+describe("createSensorMask (MAP-1: contacts only in revealed rooms)", () => {
+    // 6 × 3 cells of 1 m:   # A A d B #     A = room 0, B = room 1, d = door passage, # = wall
+    function tiny() {
+        const cols = 6;
+        const rows = 3;
+        const cells = new Uint8Array(cols * rows);
+        const roomIndex = new Uint16Array(cols * rows);
+        const at = (col, row = 1) => row * cols + col;
+        [1, 2].forEach((col) => { cells[at(col)] = 1; roomIndex[at(col)] = 1; });
+        cells[at(3)] = 1; // door passage: floor without a room
+        cells[at(4)] = 2; // furniture cell of room B: still floor of the room
+        roomIndex[at(4)] = 2;
+        const raster = buildRoomRaster({ cols, rows, cellSize: 1, originX: 10, originZ: -5, cells, roomIndex }, 2);
+        const model = new ExplorationModel([{ area: raster.area[0] }, { area: raster.area[1] }], raster.totalArea);
+        return { raster, model, mask: createSensorMask(raster, model), point: (col, row = 1) => ({ x: 10 + col + 0.5, z: -5 + row + 0.5 }) };
+    }
+
+    it("maps a point to the room that owns its map cell; walls and the outside own nothing", () => {
+        const { mask, point } = tiny();
+        expect(mask.roomAt(point(1))).toBe(0);
+        expect(mask.roomAt(point(2))).toBe(0);
+        expect(mask.roomAt(point(4))).toBe(1);
+        // The door passage is painted with one of the rooms it connects (here the first reached).
+        expect([0, 1]).toContain(mask.roomAt(point(3)));
+        expect(mask.roomAt(point(0))).toBe(-1); // wall
+        expect(mask.roomAt(point(5))).toBe(-1);
+        expect(mask.roomAt(point(2, 0))).toBe(-1); // row of walls above
+        expect(mask.roomAt({ x: 9.99, z: -4 })).toBe(-1); // off the grid
+        expect(mask.roomAt({ x: 16.01, z: -4 })).toBe(-1);
+        expect(mask.roomAt({ x: 11.5, z: -5.01 })).toBe(-1);
+        expect(mask.roomAt({ x: 11.5, z: -1.99 })).toBe(-1);
+        expect(mask.roomAt({ x: NaN, z: -4 })).toBe(-1);
+        expect(mask.roomAt({ x: 11.5, z: undefined })).toBe(-1);
+    });
+
+    it("shows nothing in an unrevealed room, then follows the reveal room by room", () => {
+        const { mask, model, point } = tiny();
+        expect(mask.shows(point(1))).toBe(false);
+        expect(mask.shows(point(4))).toBe(false);
+        model.visit(0);
+        expect(mask.shows(point(1))).toBe(true);
+        expect(mask.shows(point(2))).toBe(true);
+        expect(mask.shows(point(4))).toBe(false); // the neighbour is still black
+        expect(mask.shows(point(3))).toBe(mask.roomAt(point(3)) === 0);
+        model.reveal(1); // seen through the open door
+        expect(mask.shows(point(4))).toBe(true);
+        expect(mask.shows(point(0))).toBe(false); // a wall never shows a contact
+        expect(mask.shows({ x: 0, z: 0 })).toBe(false);
+    });
+
+    it("the plan download (knowAll) reveals no contact: rooms known only as outlines stay masked", () => {
+        const { mask, model, point } = tiny();
+        model.knowAll();
+        expect(model.revealedCount).toBe(0);
+        expect([...model.known]).toEqual([1, 1]);
+        // Outline and "?" on the map, not explored: the sensor shows nothing there.
+        expect(mask.shows(point(1))).toBe(false);
+        expect(mask.shows(point(4))).toBe(false);
+        // Revealing one of them afterwards shows its contacts, the other stays masked.
+        model.reveal(1);
+        expect(mask.shows(point(4))).toBe(true);
+        expect(mask.shows(point(1))).toBe(false);
+        expect(mask.shows(point(5))).toBe(false);
+        model.visit(0);
+        expect(mask.shows(point(1))).toBe(true);
+    });
+
+    it("the plan before or after a visit changes nothing: only the revealed flag counts", () => {
+        const first = tiny();
+        first.model.visit(0);
+        first.model.knowAll();
+        const second = tiny();
+        second.model.knowAll();
+        second.model.visit(0);
+        for (const { mask, point } of [first, second]) {
+            expect(mask.shows(point(1))).toBe(true);
+            expect(mask.shows(point(2))).toBe(true);
+            expect(mask.shows(point(4))).toBe(false);
+        }
+    });
+
+    it.each([1, 5, 9])("S%i: agrees with the revealed rooms on every cell, with and without the plan", (sector) => {
+        const world = v7World(sector);
+        const grid = world.walkGrid;
+        const raster = buildRoomRaster(grid, world.rooms.length);
+        const model = new ExplorationModel(world.rooms.map((room, index) => ({ area: raster.area[index] })), raster.totalArea);
+        const mask = createSensorMask(raster, model);
+        const start = world.rooms.findIndex((room) => room.id === world.startRoomId);
+        model.visit(start);
+        const point = { x: 0, z: 0 };
+        const shownArea = () => {
+            let shown = 0;
+            for (let row = 0; row < grid.rows; row += 1) {
+                for (let col = 0; col < grid.cols; col += 1) {
+                    point.x = grid.originX + (col + 0.5) * grid.cellSize;
+                    point.z = grid.originZ + (row + 0.5) * grid.cellSize;
+                    const owner = raster.owner[row * grid.cols + col];
+                    if (mask.roomAt(point) !== owner) throw new Error(`owner of cell ${col},${row}`);
+                    const expected = owner >= 0 && model.revealed[owner] === 1;
+                    if (mask.shows(point) !== expected) throw new Error(`cell ${col},${row}`);
+                    if (expected) shown += 1;
+                }
+            }
+            return shown * grid.cellSize * grid.cellSize;
+        };
+        // Exactly the start room's cells (its door passages included) show contacts.
+        expect(shownArea()).toBeCloseTo(raster.area[start], 6);
+        // The terminal's plan makes every room known and adds not a single cell.
+        model.knowAll();
+        expect(model.knownCount).toBe(world.rooms.length);
+        expect(shownArea()).toBeCloseTo(raster.area[start], 6);
+        // The explored share and the sensor's area are the same thing (02 §14.4).
+        expect(shownArea() / raster.totalArea).toBeCloseTo(model.revealedRatio(), 9);
+        const next = world.rooms.findIndex((room, index) => index !== start && raster.area[index] > 0);
+        model.reveal(next);
+        expect(shownArea()).toBeCloseTo(raster.area[start] + raster.area[next], 6);
+        expect(shownArea() / raster.totalArea).toBeCloseTo(model.revealedRatio(), 9);
+    });
+});
+
 describe("routeToObjective", () => {
     it("routes over the nav graph from the player's node to the objective", () => {
         const world = v7World(3);
@@ -386,7 +509,8 @@ describe("minimap level system (Node, no DOM)", () => {
         expect(before.playerRoomId).toBe(world.startRoomId);
         expect(before.visitedRoomIds).toEqual([world.startRoomId]);
         expect(before.revealedRatio).toBeGreaterThan(0);
-        expect(before.markers).toEqual({ objective: null, pickups: 0, survivors: 0, lastAliens: 0 });
+        expect(before.markers).toEqual({ objective: null, pickups: 0, survivors: 0, lastAliens: 0, enemies: 0, enemiesHidden: 0 });
+        expect(before.revealedRoomIds).toContain(world.startRoomId);
 
         // Walk into the room behind an open start door (doors start open in collision).
         const door = world.doors.find((item) => item.a === world.startRoomId || item.b === world.startRoomId);
@@ -442,6 +566,102 @@ describe("minimap level system (Node, no DOM)", () => {
         system.dispose();
     });
 
+    it("MAP-1: an enemy in an unrevealed room is no contact; it appears when the room is revealed", () => {
+        const world = freshWorld(2);
+        const ctx = fakeCtx(world);
+        const start = world.playerStart;
+        const startIndex = world.rooms.findIndex((room) => room.id === world.startRoomId);
+        // A room within radar range that the start room cannot see (not revealed at the start).
+        const probe = createMinimapSystem(ctx, world, { document: null, window: null });
+        const hiddenIndex = world.rooms.findIndex((room, index) => index !== startIndex
+            && !probe.model.revealed[index]
+            && Math.hypot(room.anchor.x - start.x, room.anchor.z - start.z) < 30
+            && probe.sensorMask.roomAt(room.anchor) === index);
+        probe.dispose();
+        expect(hiddenIndex).toBeGreaterThanOrEqual(0);
+        const hiddenRoom = world.rooms[hiddenIndex];
+        const entity = (position, extra = {}) => ({ position, boss: false, ceiling: false, inVent: false, speed: 1, family: "crawler", ...extra });
+        const inStart = entity({ x: start.x, z: start.z });
+        const inHidden = entity({ x: hiddenRoom.anchor.x, z: hiddenRoom.anchor.z }, { boss: true });
+        const inDuct = entity({ x: start.x, z: start.z }, { inVent: true });
+        const outOfRange = entity({ x: start.x + 500, z: start.z });
+        const radar = [inStart, inHidden, inDuct, outOfRange];
+        ctx.level = { enemies: { getRadarEntities: () => radar } };
+        const system = createMinimapSystem(ctx, world, { document: null, window: null });
+        expect(system.sensorMask.shows(inStart.position)).toBe(true);
+        expect(system.sensorMask.shows(inHidden.position)).toBe(false);
+        // Only the enemy in the revealed start room; the black room and the duct hide theirs.
+        expect(system.state().markers).toMatchObject({ enemies: 1, enemiesHidden: 2 });
+        expect(system.state().revealedRoomIds).not.toContain(hiddenRoom.id);
+
+        // Revealed (seen through a door or entered): the contact appears.
+        system.model.reveal(hiddenIndex);
+        expect(system.sensorMask.shows(inHidden.position)).toBe(true);
+        expect(system.state().markers).toMatchObject({ enemies: 2, enemiesHidden: 1 });
+        expect(system.state().revealedRoomIds).toContain(hiddenRoom.id);
+        // A duct is never a room of the map, even under a revealed room.
+        inDuct.position = { x: hiddenRoom.anchor.x, z: hiddenRoom.anchor.z };
+        expect(system.state().markers).toMatchObject({ enemies: 2, enemiesHidden: 1 });
+        system.dispose();
+    });
+
+    it("MAP-1: the terminal's plan adds no contact; the last aliens are never masked (GAME-3)", () => {
+        const world = freshWorld(2);
+        const ctx = fakeCtx(world);
+        const start = world.playerStart;
+        const startIndex = world.rooms.findIndex((room) => room.id === world.startRoomId);
+        const far = world.rooms.find((room, index) => index !== startIndex
+            && Math.hypot(room.anchor.x - start.x, room.anchor.z - start.z) > 40);
+        const probe = createMinimapSystem(ctx, world, { document: null, window: null });
+        // A room in radar range that the start room does not reveal (no open door in sight).
+        const nearIndex = world.rooms.findIndex((room, index) => index !== startIndex
+            && !probe.model.revealed[index]
+            && Math.hypot(room.anchor.x - start.x, room.anchor.z - start.z) < 30
+            && probe.sensorMask.roomAt(room.anchor) === index);
+        probe.dispose();
+        expect(nearIndex).toBeGreaterThanOrEqual(0);
+        const near = world.rooms[nearIndex];
+        const radar = [
+            { position: { x: near.anchor.x, z: near.anchor.z }, boss: false, ceiling: false, inVent: false, speed: 0 },
+            { position: { x: start.x, z: start.z }, boss: false, ceiling: false, inVent: false, speed: 1 },
+        ];
+        const contacts = [
+            { x: far.anchor.x, z: far.anchor.z, countsForClear: true },
+            { x: near.anchor.x, z: near.anchor.z, countsForClear: false }, // sessile shrieker: not hunted
+        ];
+        ctx.level = { enemies: { getRadarEntities: () => radar, getMinimapContacts: () => contacts } };
+        world.worldHooks = { objectives: { current: null, changes: 0, showLastAliens: true } };
+        const system = createMinimapSystem(ctx, world, { document: null, window: null });
+        const before = system.state();
+        expect(before.markers).toMatchObject({ enemies: 1, enemiesHidden: 1, lastAliens: 1 });
+        // The deliberate exception: the last alien lies in a black room beyond radar range.
+        expect(system.sensorMask.shows({ x: far.anchor.x, z: far.anchor.z })).toBe(false);
+
+        // The plan from the terminal: every room is known (outline, "?"), none more revealed.
+        world.exploration.knowAll();
+        const planned = system.state();
+        expect(planned.knownAll).toBe(true);
+        expect(planned.knownRooms).toBe(world.rooms.length);
+        expect(planned.revealedRoomIds).toEqual(before.revealedRoomIds);
+        expect(planned.revealedRoomIds).not.toContain(near.id);
+        expect(system.sensorMask.shows(radar[0].position)).toBe(false);
+        expect(planned.markers).toMatchObject({ enemies: 1, enemiesHidden: 1, lastAliens: 1 });
+
+        // The player gets there (or sees in through a door): now the contact shows.
+        system.model.reveal(nearIndex);
+        expect(system.state().markers).toMatchObject({ enemies: 2, enemiesHidden: 0, lastAliens: 1 });
+        system.dispose();
+    });
+
+    it("MAP-1: the legend says where the sensor shows enemies; the last aliens keep their row", () => {
+        const rows = new Map(MAP_LEGEND);
+        // "Prozkoumané" is the legend's own word for revealed ("Prozkoumáno N %" below it):
+        // the rooms the plan draws as an outline with "?" are not explored.
+        expect(rows.get("enemy")).toBe("Vetřelci v dosahu senzoru (jen prozkoumané prostory)");
+        expect(rows.get("last")).toBe("Poslední vetřelci");
+        expect(MAP_LEGEND).toHaveLength(11);
+    });
+
     it("returns null without rooms or walk grid; the provider wraps the factory", () => {
         expect(createMinimapSystem({}, { rooms: [], walkGrid: null }, { document: null })).toBeNull();
         const provider = createMinimapProvider({ document: null, window: null });
@@ -467,5 +687,122 @@ describe("minimap level system (Node, no DOM)", () => {
         expect(MINIMAP_RULES.revealInterval).toBeCloseTo(0.2, 9);
         expect(MINIMAP_RULES.drawInterval).toBeCloseTo(1 / 15, 9);
         expect(MINIMAP_RULES.revealDistance).toBe(14);
+    });
+});
+
+describe("minimap level system with a fake corner canvas (MAP-1: paint before the contact)", () => {
+    /** A 2D context that accepts every call and property (the test counts draws, not pixels). */
+    function fakeContext() {
+        const store = {};
+        return new Proxy(store, {
+            get: (target, key) => (key in target ? target[key] : () => {}),
+            set: (target, key, value) => {
+                target[key] = value;
+                return true;
+            },
+        });
+    }
+
+    function fakeCanvas() {
+        const context = fakeContext();
+        return {
+            width: 0,
+            height: 0,
+            clientWidth: 220,
+            classList: { add() {}, remove() {}, toggle() {}, contains: () => false },
+            setAttribute() {},
+            getContext: () => context,
+        };
+    }
+
+    /** Only the corner view exists (#minimap); the station map and the legend are missing. */
+    function fakeDocument() {
+        const corner = fakeCanvas();
+        return {
+            pointerLockElement: null,
+            getElementById: (id) => (id === "minimap" ? corner : null),
+            createElement: () => fakeCanvas(),
+            addEventListener() {},
+            removeEventListener() {},
+        };
+    }
+
+    it("a room revealed through an opened door forces the corner draw in that very frame", () => {
+        const world = freshWorld(1);
+        const { collision, rooms, doors } = world;
+        const startIndex = rooms.findIndex((room) => room.id === world.startRoomId);
+        const doorIndex = doors.findIndex((door) => door.kind !== "open"
+            && (door.a === world.startRoomId || door.b === world.startRoomId));
+        const door = doors[doorIndex];
+        const other = rooms.findIndex((room) => room.id === (door.a === world.startRoomId ? door.b : door.a));
+        // 1.5 m inside the start room, in front of the door, along its normal.
+        const start = rooms[startIndex];
+        const nx = door.axis === "x" ? 0 : Math.sign(start.center.x - door.x) || 1;
+        const nz = door.axis === "x" ? Math.sign(start.center.z - door.z) || 1 : 0;
+        const depth = door.rect ? (door.axis === "x" ? door.rect.maxZ - door.rect.minZ : door.rect.maxX - door.rect.minX) : 0;
+        const position = { x: door.x + nx * (depth / 2 + 1.5), y: 1.7, z: door.z + nz * (depth / 2 + 1.5) };
+        expect(collision.roomAt(position.x, position.z)).toBe(world.startRoomId);
+        collision.setDoorState(doorIndex, DOOR_STATE.CLOSED);
+
+        const ctx = { bus: new EventBus({ rethrow: true }), player: { camera: { position }, yaw: 0 }, level: null };
+        // No periodic draw in this test: every draw below is a forced one.
+        const rules = { ...MINIMAP_RULES, drawInterval: 1e9 };
+        const system = createMinimapSystem(ctx, world, { document: fakeDocument(), window: null, rules, now: () => 0 });
+        const frame = { player: ctx.player, level: null, realFrame: true };
+        const dt = 1 / 60;
+        let t = 0;
+        const tick = () => {
+            t += dt;
+            system.update(dt, t, frame);
+        };
+        tick(); // the first frame draws (sector start)
+        expect(system.state().cornerDraws).toBe(1);
+        expect(system.model.revealed[other]).toBe(0);
+        // The door stays closed for a second: reveal ticks find nothing new, nothing is drawn.
+        for (let i = 0; i < 60; i += 1) tick();
+        expect(system.state().cornerDraws).toBe(1);
+        expect(system.sensorMask.shows(rooms[other].anchor)).toBe(false);
+
+        // The door opens. The next 5 Hz reveal tick reveals the room behind it …
+        collision.setDoorState(doorIndex, DOOR_STATE.OPEN);
+        let frames = 0;
+        while (!system.model.revealed[other] && frames < 30) {
+            expect(system.state().cornerDraws).toBe(1);
+            tick();
+            frames += 1;
+        }
+        expect(system.model.revealed[other]).toBe(1);
+        expect(frames).toBeLessThanOrEqual(13); // ≤ one reveal interval (0.2 s at 60 fps)
+        // … and the corner is painted in the same update, before the sensor (order 1200 of
+        // the next frame) may show a contact there.
+        expect(system.state().cornerDraws).toBe(2);
+        expect(system.sensorMask.shows(rooms[other].anchor)).toBe(system.sensorMask.roomAt(rooms[other].anchor) === other);
+        // Nothing new afterwards: no further forced draw.
+        for (let i = 0; i < 60; i += 1) tick();
+        expect(system.state().cornerDraws).toBe(2);
+        system.dispose();
+    });
+
+    it("tickGame steps (no real frame) keep the forced draw for the next real frame", () => {
+        const world = freshWorld(1);
+        const start = world.playerStart;
+        const ctx = { bus: new EventBus({ rethrow: true }), player: { camera: { position: { x: start.x, y: 1.7, z: start.z } }, yaw: 0 }, level: null };
+        const rules = { ...MINIMAP_RULES, drawInterval: 1e9 };
+        const system = createMinimapSystem(ctx, world, { document: fakeDocument(), window: null, rules, now: () => 0 });
+        const real = { player: ctx.player, level: null, realFrame: true };
+        const simulated = { player: ctx.player, level: null, realFrame: false };
+        system.update(1 / 60, 0, real);
+        expect(system.state().cornerDraws).toBe(1);
+        // A simulated step into the next room: revealed in the model, drawn by no one yet.
+        const door = world.doors.find((item) => item.a === world.startRoomId || item.b === world.startRoomId);
+        const next = world.rooms.find((room) => room.id === (door.a === world.startRoomId ? door.b : door.a));
+        ctx.player.camera.position.x = next.anchor.x;
+        ctx.player.camera.position.z = next.anchor.z;
+        system.update(0.2, 0.2, simulated);
+        expect(system.state().revealedRoomIds).toContain(next.id);
+        expect(system.state().cornerDraws).toBe(1);
+        system.update(1 / 60, 0.22, real);
+        expect(system.state().cornerDraws).toBe(2);
+        system.dispose();
     });
 });

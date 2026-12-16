@@ -702,6 +702,43 @@ describe("calm behaviours (doc 03, 8.4)", () => {
         expect(stops).toBeGreaterThan(10);
     });
 
+    it("a patrol whose every stop is out of reach rests until the graph changes (hotfix AI-2: a sealed arena door)", () => {
+        const world = createWorld();
+        setPlayer(world, 200, 200);
+        const agent = spawn(world, { x: 21, z: 21, calmMode: "patrol" });
+        const b = agent.brain;
+        expect(b.routeLen).toBeGreaterThanOrEqual(3);
+        for (let i = 0; i < 40; i += 1) step(world, 0.05, { vision: false, move: false });
+        expect(agent.intent.move).toBe(MOVE.PATH);
+        // a door locks: no stop of the route can be reached any more
+        const realGet = world.paths.get;
+        world.paths.get = () => [];
+        let walking = 0;
+        let frames = 0;
+        let cutAt = null;
+        for (let i = 0; i < 600; i += 1) {
+            step(world, 0.05, { vision: false, move: false });
+            if (cutAt === null && b.patrolCutVersion >= 0) cutAt = i * 0.05;
+            if (cutAt !== null) {
+                frames += 1;
+                if (agent.intent.move !== MOVE.NONE) walking += 1;
+            }
+        }
+        // one round of the route (0.5 s a leg), then no more "walking on the spot" (before: for ever)
+        expect(cutAt).not.toBeNull();
+        // (at most two rounds: 0.5 s a leg and one stop of 1–4 s at the node it stands on)
+        expect(cutAt).toBeLessThan(2 * b.routeLen * 0.6 + 5);
+        expect(frames).toBeGreaterThan(300);
+        expect(walking).toBe(0);
+        expect([S.IDLE, S.PATROL]).toContain(agent.aiSub);
+        expect(b.patrolFailed).toBe(false);
+        // the door unlocks (the graph's version moves): the patrol goes on
+        world.paths.get = realGet;
+        world.graph.bumpVersion();
+        expect(runUntil(world, () => agent.aiSub === S.PATROL && agent.intent.move === MOVE.PATH, 12, { vision: false })).toBe(true);
+        expect(b.patrolCutVersion).toBe(-1);
+    });
+
     it("wander ↔ idle near home, idle animations trigger every 3–7 s", () => {
         const world = createWorld();
         setPlayer(world, 200, 200);
@@ -756,6 +793,176 @@ describe("calm behaviours (doc 03, 8.4)", () => {
 });
 
 // ------------------------------------------------------------------ public state, determinism
+
+describe("hotfix v7.1: a boss does not give up, a searcher does not stand (AI-2, AI-3)", () => {
+    const bossProfile = () => createBrainProfile("boss", { attackRange: 1.8, engageRange: [0, 2.6] });
+
+    it("a boss that saw the player keeps chasing it out of sight, tracking the real position (FLOW)", () => {
+        const world = createWorld();
+        setPlayer(world, 0, 0);
+        const boss = spawn(world, { x: 21, z: 0, heading: -Math.PI / 2, family: "boss", profile: bossProfile() });
+        expect(boss.aiSub).toBe(S.IDLE);
+        expect(boss.brain.fight).toBe(false);
+        forceSight(world, boss);
+        step(world, 0.05, { vision: false, move: false });
+        expect(boss.brain.fight).toBe(true);
+        expect(boss.aiSub).toBe(S.CHASE);
+        // the player disappears to the far corner of the station: no sight for 60 s
+        setPlayer(world, 42, 42);
+        const seen = new Set();
+        for (let i = 0; i < 60 * 20; i += 1) {
+            step(world, 0.05, { vision: true, los: () => false, move: false });
+            seen.add(boss.aiSub);
+        }
+        // before the fix: chase (3 s) → investigate → search → idle for good
+        expect([...seen]).toEqual([S.CHASE]);
+        expect(boss.intent.move).toBe(MOVE.FLOW);
+        expect(boss.intent.gait).toBe(GAIT.RUN);
+        expect(boss.intent.goal.x).toBe(42);
+        expect(boss.intent.goal.z).toBe(42);
+        expect(boss.intent.goalNode).toBe(world.player.node);
+        expect(boss.awareness).toBeGreaterThanOrEqual(0.95);
+        // the player moves on: the goal follows it, not the last known position
+        setPlayer(world, 0, 42);
+        step(world, 0.05, { vision: true, los: () => false, move: false });
+        expect(boss.intent.goal.x).toBe(0);
+        expect(boss.intent.goal.z).toBe(42);
+    });
+
+    it("a hit starts the fight; a boss that only heard a shot may still go calm; regular enemies are unchanged", () => {
+        const world = createWorld();
+        setPlayer(world, 0, 0);
+        const boss = spawn(world, { x: 42, z: 42, family: "boss", profile: bossProfile() });
+        world.brain.onHeard(boss, 0.9, gunshot(21, 21, 28, 1), world.ctx);
+        step(world, 0.05, { vision: false, move: false });
+        expect(boss.brain.fight).toBe(false);
+        expect(boss.aiSub).toBe(S.INVESTIGATE);
+        world.brain.onDamaged(boss, 0, 0, world.ctx);
+        expect(boss.brain.fight).toBe(true);
+        step(world, 0.05, { vision: false, move: false });
+        expect(boss.aiSub).toBe(S.CHASE);
+        expect(boss.intent.move).toBe(MOVE.FLOW);
+        // the spawn grace does not start a fight
+        const graceWorld = createWorld();
+        setPlayer(graceWorld, 0, 0);
+        graceWorld.ctx.grace = true;
+        const calm = spawn(graceWorld, { x: 21, z: 0, family: "boss", profile: bossProfile() });
+        graceWorld.brain.onDamaged(calm, 0, 0, graceWorld.ctx);
+        step(graceWorld, 0.05, { vision: false, move: false });
+        expect(calm.brain.fight).toBe(false);
+        // a crawler still loses the player: chase the last known position, then investigate and search
+        const crawlerWorld = createWorld();
+        setPlayer(crawlerWorld, 0, 0);
+        const crawler = spawn(crawlerWorld, { x: 21, z: 0, heading: -Math.PI / 2 });
+        forceSight(crawlerWorld, crawler);
+        step(crawlerWorld, 0.05, { vision: false, move: false });
+        expect(crawler.aiSub).toBe(S.CHASE);
+        setPlayer(crawlerWorld, 42, 42);
+        const later = new Set();
+        for (let i = 0; i < 20 * 20; i += 1) {
+            step(crawlerWorld, 0.05, { vision: true, los: () => false });
+            later.add(crawler.aiSub);
+        }
+        expect(crawler.brain.fight).toBe(false);
+        expect(later.has(S.SEARCH)).toBe(true);
+        expect(crawler.intent.move === MOVE.FLOW && crawler.aiSub === S.CHASE).toBe(false);
+    });
+
+    it("the proximity sense turns an idle enemy to investigate the player's very position", () => {
+        const world = createWorld();
+        setPlayer(world, 21, 24);
+        const agent = spawn(world, { x: 21, z: 21, heading: Math.PI }); // its back to the player, 3 m away
+        agent.presence = 1 - 3 / 5; // the runtime's input: 3 m of the 5 m range
+        let noticed = null;
+        let investigating = null;
+        for (let i = 0; i < 20 * 10 && investigating === null; i += 1) {
+            step(world, 0.05, { vision: false, move: false });
+            if (noticed === null && agent.awareness >= 0.3) noticed = world.ctx.now;
+            if (agent.aiSub === S.INVESTIGATE) investigating = world.ctx.now;
+        }
+        expect(noticed).toBeLessThan(2);
+        expect(investigating).toBeLessThan(4);
+        expect(agent.memory.heard.kind).toBe("presence");
+        expect(agent.brain.inv.x).toBe(21);
+        expect(agent.brain.inv.z).toBe(24);
+        // without the input nothing happens
+        const quiet = spawn(world, { x: 21, z: 27, heading: 0 });
+        for (let i = 0; i < 20 * 6; i += 1) world.brain.tick(quiet, world.ctx, 0.05);
+        expect(quiet.awareness).toBe(0);
+    });
+
+    it("an investigator that cannot get closer gives the spot up, searches on the move and comes back later", () => {
+        const world = createWorld();
+        setPlayer(world, 0, 0);
+        const agent = spawn(world, { x: 21, z: 21 });
+        // a sound 6 m away that the agent cannot walk to (the test never moves it)
+        world.brain.onHeard(agent, 0.95, gunshot(21, 27, 28, 1), world.ctx);
+        step(world, 0.05, { vision: false, move: false });
+        expect(agent.aiSub).toBe(S.INVESTIGATE);
+        const gaveUp = runUntil(world, () => agent.aiSub === S.SEARCH, BRAIN.investigateStallSeconds + 1, { vision: false, move: false });
+        expect(gaveUp).toBe(true);
+        expect(agent.brain.deadUntil).toBeGreaterThan(world.ctx.now);
+        // the same noise again from the same spot does not pull it back at once …
+        world.brain.onHeard(agent, 0.95, gunshot(21, 27, 28, 1), world.ctx);
+        step(world, 0.05, { vision: false, move: false });
+        expect(agent.aiSub).toBe(S.SEARCH);
+        // … a noise elsewhere does …
+        world.brain.onHeard(agent, 0.95, gunshot(0, 21, 28, 1), world.ctx);
+        step(world, 0.05, { vision: false, move: false });
+        expect(agent.aiSub).toBe(S.INVESTIGATE);
+        // … and while it walks (it makes headway) it is never given up
+        const walker = spawn(world, { x: 42, z: 0 });
+        world.brain.onHeard(walker, 0.95, gunshot(0, 42, 28, 1), world.ctx);
+        step(world, 0.05, { vision: false });
+        expect(walker.aiSub).toBe(S.INVESTIGATE);
+        for (let i = 0; i < 20 * 6; i += 1) {
+            step(world, 0.05, { vision: false });
+            if (walker.aiSub !== S.INVESTIGATE) break;
+        }
+        expect(walker.brain.deadUntil).toBe(-Infinity);
+    });
+
+    it("with no search point left the searcher strolls to a node nearby instead of turning on the spot", () => {
+        const world = createWorld();
+        setPlayer(world, 0, 0);
+        const agent = spawn(world, { x: 21, z: 21 });
+        world.brain.onHeard(agent, 0.95, gunshot(21, 21, 28, 1), world.ctx);
+        step(world, 0.05, { vision: false });
+        runUntil(world, () => agent.aiSub === S.SEARCH, 3, { vision: false });
+        expect(agent.aiSub).toBe(S.SEARCH);
+        // the squad mates took every point
+        agent.brain.searchCount = 0;
+        agent.brain.searchIndex = 0;
+        agent.brain.searchPending = false;
+        agent.brain.searchLooking = true;
+        agent.brain.searchLookT = BRAIN.searchLookSeconds;
+        step(world, 0.05, { vision: false, move: false });
+        expect(agent.aiSub).toBe(S.SEARCH);
+        expect(agent.brain.searchCount).toBe(1);
+        step(world, 0.05, { vision: false, move: false }); // the next tick walks
+        expect(agent.intent.move).toBe(MOVE.PATH);
+        expect(agent.intent.goalNode).toBe(agent.brain.searchPts[0]);
+        expect(agent.intent.goalNode).not.toBe(agent.navNode);
+    });
+
+    it("tactics plan with the runtime's nav class, not the body's own class", () => {
+        const world = createWorld();
+        setPlayer(world, 0, 0);
+        const agent = spawn(world, { x: 21, z: 21, calmMode: "wander" });
+        const seenClasses = [];
+        const original = world.tactics.wanderTarget.bind(world.tactics);
+        world.tactics.wanderTarget = (home, rng, opts) => {
+            seenClasses.push(opts.sizeClass);
+            return original(home, rng, opts);
+        };
+        agent.sizeClass = 3;
+        agent.navClass = 1; // a big body on a station of narrow doors plans one class down
+        agent.brain.wanderNode = -2;
+        step(world, 0.05, { vision: false, move: false });
+        expect(seenClasses.length).toBeGreaterThan(0);
+        expect(seenClasses.every((value) => value === 1)).toBe(true);
+    });
+});
 
 describe("public state and determinism", () => {
     it("publicState() returns only AI_STATES values", () => {

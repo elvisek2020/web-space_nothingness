@@ -26,7 +26,7 @@ E2E se pouští lokálně. Jednotlivé vrstvy:
 .venv/bin/python -m pytest -q          # backend (≈ 1 s)
 npx vitest run                         # unit testy (≈ 10 s)
 npx vitest run tests/unit/score-ceiling.test.js   # jeden soubor
-PW_PORT=4173 npx playwright test       # E2E, 78 testů (≈ 17 min, na vytíženém stroji déle)
+PW_PORT=4173 npx playwright test       # E2E, 92 testů (≈ 21 min, na vytíženém stroji déle)
 PW_PORT=4173 npx playwright test tests/e2e/world.spec.js -g N3   # jeden test
 ```
 

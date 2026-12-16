@@ -176,7 +176,7 @@ describe("RenderingPipeline A4 methods", () => {
         expect(() => low.enablePassesForWarmup()()).not.toThrow();
     });
 
-    it("sampleFrame drops the scale after a second of slow frames at the 60 fps target", () => {
+    it("sampleFrame chooses a lower scale after a second of slow frames at the 60 fps target", () => {
         const pipeline = stubPipeline("high");
         let now = 10;
         let changed = false;
@@ -185,6 +185,10 @@ describe("RenderingPipeline A4 methods", () => {
             changed = pipeline.sampleFrame(25, now, 16.67);
         }
         expect(changed).toBe(true);
+        // REN-1: chosen, not applied; the next render() applies it before drawing.
+        expect(pipeline.renderScale).toBe(1);
+        expect(pipeline.getStats().pendingScale).toBe(0.9);
+        expect(pipeline.applyPendingScale()).toBe(true);
         expect(pipeline.renderScale).toBe(0.9);
         expect(pipeline.pixelRatio).toBeCloseTo(1.5 * 0.9);
         expect(stubPipeline("high", { adaptive: false }).sampleFrame(25, 1, 16.67)).toBe(false);
@@ -197,9 +201,96 @@ describe("RenderingPipeline A4 methods", () => {
         for (let index = 0; index < 800; index += 1) { // 6.6 s: EMA settles, then upHoldS (4 s)
             now += 0.0083;
             pipeline.sampleFrame(8.3, now, 8.33);
+            pipeline.applyPendingScale(); // what render() does at the start of the next frame
         }
         expect(pipeline.adaptive.downThresholdMs).toBeCloseTo(1.09 * 8.33);
         expect(pipeline.renderScale).toBeGreaterThan(0.8); // 8.3 ms holds the 120 Hz target
+    });
+
+    // REN-1 (hotfix v7.1): changing the pixel ratio reallocates the canvas, which the browser
+    // then presents empty. The adaptive resolution decides after a frame was drawn
+    // (GameLoop._measure), so the change must wait for the next render().
+    describe("REN-1: the canvas is never reallocated after a frame was drawn", () => {
+        /** A stub pipeline whose render() records the order of reallocations and draws. */
+        function drawingPipeline(quality = "high") {
+            const pipeline = stubPipeline(quality);
+            const log = [];
+            pipeline.autoFar = false;
+            pipeline.renderer.setPixelRatio = vi.fn(() => log.push("realloc"));
+            pipeline.renderer.info.reset = () => {};
+            pipeline.renderer.render = vi.fn(() => log.push("draw"));
+            if (pipeline.composer) {
+                pipeline.composer.setPixelRatio = vi.fn();
+                pipeline.composer.render = vi.fn(() => log.push("draw"));
+            } else {
+                pipeline.directLook = false;
+            }
+            return { pipeline, log };
+        }
+        const decide = (pipeline, scale) => {
+            const controller = pipeline.adaptive;
+            pipeline.adaptive = { scale, setTargetInterval() {}, reset() {}, sample: () => true };
+            const changed = pipeline.sampleFrame(20, 1, 16.67);
+            pipeline.adaptive = controller;
+            return changed;
+        };
+
+        for (const quality of ["high", "low"]) {
+            it(`sampleFrame leaves the canvas alone; render() reallocates and then draws (${quality})`, () => {
+                const { pipeline, log } = drawingPipeline(quality);
+                const start = pipeline.renderScale;
+                pipeline.render(1 / 60);
+                expect(log).toEqual(["draw"]);
+                expect(decide(pipeline, 0.8)).toBe(true);
+                // after the frame: nothing touched the canvas, the scale only waits
+                expect(log).toEqual(["draw"]);
+                expect(pipeline.renderer.setPixelRatio).not.toHaveBeenCalled();
+                expect(pipeline.renderScale).toBe(start);
+                expect(pipeline.needsRedraw).toBeFalsy();
+                expect(pipeline.getStats()).toMatchObject({ pendingScale: 0.8, needsRedraw: false, scaleChanges: 0 });
+                pipeline.render(1 / 60);
+                // next frame: reallocation first, the draw right after it in the same call
+                expect(log).toEqual(["draw", "realloc", "draw"]);
+                expect(pipeline.renderScale).toBe(0.8);
+                expect(pipeline.getStats()).toMatchObject({ pendingScale: null, needsRedraw: false, scaleChanges: 1, canvasResizes: 1 });
+                pipeline.render(1 / 60);
+                expect(log).toEqual(["draw", "realloc", "draw", "draw"]); // applied once
+            });
+        }
+
+        it("a decision equal to the current scale reallocates nothing", () => {
+            const { pipeline, log } = drawingPipeline("high");
+            expect(decide(pipeline, 1)).toBe(false);
+            pipeline.render(1 / 60);
+            expect(log).toEqual(["draw"]);
+            expect(pipeline.getStats().canvasResizes).toBe(0);
+        });
+
+        it("a manual setRenderScale replaces a pending decision and marks the canvas empty until the next draw", () => {
+            const { pipeline, log } = drawingPipeline("high");
+            decide(pipeline, 0.8);
+            expect(pipeline.setRenderScale(0.7)).toBe(0.7);
+            expect(pipeline.getStats()).toMatchObject({ pendingScale: null, renderScale: 0.7, needsRedraw: true });
+            pipeline.render(1 / 60);
+            expect(log).toEqual(["realloc", "draw"]);
+            expect(pipeline.renderScale).toBe(0.7);
+            expect(pipeline.needsRedraw).toBe(false);
+        });
+
+        it("a window resize marks the canvas empty until the next draw", () => {
+            const { pipeline } = drawingPipeline("high");
+            pipeline.renderer.setSize = vi.fn();
+            pipeline.composer.setSize = vi.fn();
+            vi.stubGlobal("window", { devicePixelRatio: 2, innerWidth: 800, innerHeight: 600 });
+            try {
+                pipeline.resize(800, 600);
+            } finally {
+                vi.unstubAllGlobals();
+            }
+            expect(pipeline.needsRedraw).toBe(true);
+            pipeline.render(1 / 60);
+            expect(pipeline.needsRedraw).toBe(false);
+        });
     });
 
     it("the far plane follows the fog while autoFar is on", () => {

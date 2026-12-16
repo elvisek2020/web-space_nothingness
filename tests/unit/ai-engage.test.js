@@ -10,6 +10,8 @@ import { AI_EVENTS, ENEMY_ATTACKS, ENEMY_TYPES } from "../../app/static/js/confi
 import { ATTACK_EVENT, attackReadyFor, beginAttack, flashStrength, resolveAttack, stepAttack, strikeConnects } from "../../app/static/js/ai/attacks.js";
 import { combatDefinition } from "../../app/static/js/ai/runtime/enemy-agent.js";
 import { FAMILY_HANDLERS } from "../../app/static/js/ai/types/index.js";
+import { pickBackOff } from "../../app/static/js/ai/types/common.js";
+import { BRAIN } from "../../app/static/js/ai/behavior-defaults.js";
 import { createRuntime, installDomStub, removeDomStub } from "./ai-runtime-helpers.js";
 
 beforeAll(() => installDomStub());
@@ -102,6 +104,77 @@ async function arena(level = 9, clear = 9) {
     runtime.manager._trackPlayer(runtime.player, 0);
     return runtime;
 }
+
+describe("ranged back-off (ai/types/common.js, hotfix AI-2)", () => {
+    // the shooter at the origin facing the player 2 m away on +z; angles of the picked spot from "straight back" (−z)
+    const make = (id = 0) => ({ id, radius: 0.85, heading: 0, pos: { x: 0, z: 0 }, brain: { backX: 0, backZ: 0, backUntil: -Infinity, backOk: true } });
+    const ctxOf = (clear, sees = null) => ({
+        now: 10,
+        player: { x: 0, z: 2 },
+        thickClear: (ax, az, bx, bz) => clear(bx, bz),
+        ...(sees ? { sightFrom: (agent, x, z) => sees(x, z) } : {}),
+    });
+    const offBack = (b) => (Math.atan2(b.backX, -b.backZ) * 180) / Math.PI;
+
+    it("open floor: a step away from the player, a little to the side (the old sidestep)", () => {
+        const agent = make();
+        expect(pickBackOff(agent, ctxOf(() => true), 2)).toBe(true);
+        const b = agent.brain;
+        expect(Math.hypot(b.backX, b.backZ)).toBeCloseTo(BRAIN.backOffStep, 5);
+        expect(Math.abs(offBack(b))).toBeCloseTo(22, 0);
+        // farther from the player than now
+        expect(Math.hypot(b.backX, b.backZ - 2)).toBeGreaterThan(2 + 2);
+        // the odd agent steps to the other side
+        const other = make(1);
+        pickBackOff(other, ctxOf(() => true), 2);
+        expect(Math.sign(other.brain.backX)).toBe(-Math.sign(b.backX));
+    });
+
+    it("a shelf behind it: the first direction it can walk, never into the shelf", () => {
+        const agent = make();
+        // everything behind z < −0.8 is a shelf: only the sideways steps are free
+        expect(pickBackOff(agent, ctxOf((x, z) => z > -0.8), 2)).toBe(true);
+        const b = agent.brain;
+        expect(b.backZ).toBeGreaterThan(-0.8);
+        expect(Math.abs(offBack(b))).toBeGreaterThan(60);
+        expect(Math.hypot(b.backX, b.backZ - 2)).toBeGreaterThan(2);
+    });
+
+    it("prefers a spot it still sees the player from; without one any walkable spot", () => {
+        const agent = make();
+        // only the spots on the −x side keep the player in sight
+        expect(pickBackOff(agent, ctxOf(() => true, (x) => x < 0), 2)).toBe(true);
+        expect(agent.brain.backX).toBeLessThan(0);
+        const blind = make();
+        expect(pickBackOff(blind, ctxOf(() => true, () => false), 2)).toBe(true);
+        expect(Math.abs(offBack(blind.brain))).toBeCloseTo(22, 0);
+    });
+
+    it("cornered: no direction is free; the answer is kept for backOffHold s", () => {
+        const agent = make();
+        let asked = 0;
+        const ctx = ctxOf(() => {
+            asked += 1;
+            return false;
+        });
+        expect(pickBackOff(agent, ctx, 2)).toBe(false);
+        expect(asked).toBe(12); // six directions, two step lengths
+        expect(pickBackOff(agent, ctx, 2)).toBe(false);
+        expect(asked).toBe(12);
+        ctx.now += BRAIN.backOffHold + 0.01;
+        expect(pickBackOff(agent, ctx, 2)).toBe(false);
+        expect(asked).toBe(24);
+    });
+
+    it("the player inside the body: straight back from where it faces", () => {
+        const agent = make();
+        agent.heading = Math.PI / 2; // facing +x
+        const ctx = ctxOf(() => true);
+        ctx.player = { x: 0.05, z: 0 };
+        expect(pickBackOff(agent, ctx, 0.05)).toBe(true);
+        expect(agent.brain.backX).toBeLessThan(-2);
+    });
+});
 
 describe("attack phases (ai/attacks.js)", () => {
     it("every attack with damage telegraphs ≥ 0.25 s (except the swarm) and every type has its attacks", () => {

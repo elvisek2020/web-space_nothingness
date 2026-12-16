@@ -54,6 +54,16 @@ test("ceiling stalker warns, jumps to floor and respects colliders", async ({ pa
     expect(initial.stalker.state).toBe("patrol");
     expect(initial.stalker.position.y).toBeGreaterThan(3);
     expect(initial.stalker.insideCollider).toBe(false);
+    // MAP-1 (hotfix v7.1): the sensor shows a contact only in a revealed room. One step
+    // in the stalker's room reveals it (a visit); the player is back at the start afterwards.
+    await page.evaluate((roomId) => {
+        const game = window.__game;
+        const back = game.getPlayerPos();
+        const room = game.getRooms().find((item) => item.id === roomId);
+        game.setPlayerPos(room.anchor.x, room.anchor.z);
+        game.tickGame(1 / 60);
+        game.setPlayerPos(back.x, back.z);
+    }, initial.stalker.roomId);
     await expect(page.locator(".radar-ceiling").first()).toBeVisible();
 
     const cycle = await page.evaluate(() => {
@@ -131,26 +141,38 @@ test("N6 enemies roam before they detect the player", async ({ page }) => {
         game.setPerceptionEnabled(false);
         game.tickGame(3.2);
         const problems = [];
-        for (let step = 0; step < 12; step += 1) {
-            game.tickGame(1);
+        const stall = new Map();
+        const stalled = new Set();
+        for (let step = 0; step < 12 * 4; step += 1) {
+            game.tickGame(0.25);
             game.getEnemies().forEach((enemy) => {
                 if (enemy.insideCollider) problems.push(`${step}: #${enemy.id} inside a collider`);
                 if (!enemy.inVent && !game.isWalkable(enemy.position.x, enemy.position.z)) {
                     problems.push(`${step}: #${enemy.id} off the floor`);
                 }
+                // walking states with no speed: pinned by a prop or a door frame
+                const walking = (enemy.aiSub === "patrol" || enemy.aiSub === "wander") && !enemy.inVent && !enemy.vent;
+                const count = walking && enemy.speed < 0.15 ? (stall.get(enemy.id) ?? 0) + 1 : 0;
+                stall.set(enemy.id, count);
+                if (count >= 20) stalled.add(`#${enemy.id} ${enemy.type}`); // 5 s (patrol stops last 1–4 s)
             });
         }
-        return { problems, stats: game.getAiStats(), hp: game.getHP() };
+        // roamers: on the floor, not sessile, not in the ducts, not waiting in ambush
+        const still = game.getEnemies()
+            .filter((enemy) => !enemy.static && !enemy.state && !enemy.inVent && !enemy.vent && enemy.aiSub !== "ambush" && enemy.maxDisplacement <= 2)
+            .map((enemy) => `#${enemy.id} ${enemy.type} ${enemy.aiSub} ${enemy.maxDisplacement} m`);
+        return { problems, still, stalled: [...stalled], stats: game.getAiStats(), hp: game.getHP() };
     });
     expect(result.stats.version).toBe("v7");
     expect(result.problems).toEqual([]);
-    // Ceiling stalkers, ambushers and vent dwellers wait in place by design and are not counted
-    // (world generator v5 with floor islands spawns 2 + 2 of them on the S3 test station).
-    const waiting = result.stats.ceiling + (result.stats.byState.ambush ?? 0) + (result.stats.byState.vent ?? 0);
-    const ground = result.stats.total - waiting;
-    expect(ground).toBeGreaterThan(0);
-    expect(result.stats.movedSinceSpawn).toBeGreaterThanOrEqual(0.6 * ground);
-    expect(result.stats.movedSinceSpawn).toBeGreaterThanOrEqual(0.5 * result.stats.total);
+    // Hotfix v7.1 (AI-2): the strict threshold of doc 05 is back: 0.6 of everything except the
+    // ceiling stalkers. (The floor islands of world generator v5 had it relaxed to "0.6 of the
+    // ground roamers and 0.5 of all".) On the S3 test station 2 sessile shriekers, 2 hunters
+    // in ambush and 2 eels in the ducts wait by design, so every roamer has to move.
+    expect(result.stats.total - result.stats.ceiling).toBeGreaterThan(0);
+    expect(result.stats.movedSinceSpawn).toBeGreaterThanOrEqual(0.6 * (result.stats.total - result.stats.ceiling));
+    expect(result.still, "roamers that did not move 2 m").toEqual([]);
+    expect(result.stalled, "wants to walk and stands for 3 s").toEqual([]);
     expect(result.stats.byState.chase).toBe(0);
     expect(result.stats.byState.attack).toBe(0);
 });
@@ -832,3 +854,442 @@ for (const [profile, render] of [
         expect(result.perf.compileEvents, JSON.stringify(result.perf.recentCompiles)).toBe(0);
     });
 }
+
+// ---------------------------------------------------------------- hotfix v7.1 (AI-1, AI-2, AI-3)
+
+// AI-1: an engaged boss used to hang one body radius above the floor (1.35–2 m, the player's
+// head height) for up to 2.5 s at a time: the legacy "jumper" hop clamped to floor + radius.
+test("AI7 bosses stay on the floor through the whole fight", async ({ page }) => {
+    test.setTimeout(180_000);
+    await openTestGame(page);
+    for (const level of [1, 3, 4, 9]) {
+        await page.evaluate((number) => window.__game.skipToLevel(number, { spawnEnemies: true }), level);
+        const result = await page.evaluate(() => {
+            const game = window.__game;
+            game.setGodmode(true);
+            game.tickGame(3.5);
+            game.clearLivingEnemies();
+            game.tickGame(0.05);
+            const arena = game.getRooms().find((room) => room.isBoss);
+            const free = (x, z) => game.isWalkable(x, z) && !game.isInsideAnyCollider({ x, y: 0, z });
+            const pick = (x, z) => {
+                for (let r = 0; r <= 6; r += 0.5) {
+                    for (let a = 0; a < 8; a += 1) {
+                        const px = x + Math.cos((a * Math.PI) / 4) * r;
+                        const pz = z + Math.sin((a * Math.PI) / 4) * r;
+                        if (free(px, pz)) return { x: px, z: pz };
+                    }
+                }
+                return { x, z };
+            };
+            const b = arena.bounds;
+            const stops = [pick(arena.center.x + 6, arena.center.z), pick(b.minX + 1.5, (b.minZ + b.maxZ) / 2), pick(b.maxX - 1.5, b.maxZ - 1.5), pick(b.minX + 1.5, b.minZ + 1.5)];
+            const bossIds = new Set(game.getEnemies().filter((enemy) => game.getBossState().bosses.some((boss) => boss.type === enemy.type)).map((enemy) => enemy.id));
+            const ground = new Map();
+            let worst = 0;
+            let frames = 0;
+            let attacking = 0;
+            const states = new Set();
+            const types = new Set();
+            for (let second = 0; second < 30; second += 1) {
+                const stop = stops[Math.floor(second / 5) % stops.length];
+                game.setPlayerPos(stop.x, stop.z);
+                for (let frame = 0; frame < 20; frame += 1) {
+                    game.tickGame(1 / 20);
+                    game.getEnemies().forEach((enemy) => {
+                        if (!bossIds.has(enemy.id) || enemy.state) return; // enemy.state: the ceiling stalker cycle
+                        // the first sample (before any attack, in the calm state) is the ground height
+                        if (!ground.has(enemy.id)) ground.set(enemy.id, enemy.position.y);
+                        worst = Math.max(worst, Math.abs(enemy.position.y - ground.get(enemy.id)));
+                        frames += 1;
+                        states.add(enemy.aiSub);
+                        types.add(enemy.type);
+                        if (enemy.attack) attacking += 1;
+                    });
+                }
+            }
+            const definition = [...types].map((type) => game.getEnemyDefinition(type));
+            return { worst, frames, attacking, states: [...states], types: [...types], radius: definition.map((item) => item.radius), ground: [...ground.values()] };
+        });
+        expect(result.types.length, `S${level}`).toBeGreaterThan(0);
+        expect(result.frames, `S${level}`).toBeGreaterThan(500);
+        expect(result.states.some((state) => state === "chase" || state === "engage"), `S${level} ${result.states}`).toBe(true);
+        expect(result.attacking, `S${level}`).toBeGreaterThan(0);
+        // the ground height is 0.72 × radius above the floor and the body never leaves it
+        result.ground.forEach((y, index) => expect(y, `S${level}`).toBeCloseTo(0.72 * result.radius[Math.min(index, result.radius.length - 1)], 2));
+        expect(result.worst, `S${level}: lifted by ${result.worst} m`).toBeLessThan(0.001);
+    }
+});
+
+// AI-2: an idle enemy a few metres behind a shelf never noticed the player standing there, and
+// one that did was sent to the graph node behind the shelf and stood pinned against it.
+test("AI8 an enemy behind a shelf notices the player and walks round to it", async ({ page }) => {
+    test.setTimeout(120_000);
+    await openTestGame(page);
+    for (const level of [1, 5]) {
+        await page.evaluate((number) => window.__game.skipToLevel(number), level);
+        const result = await page.evaluate(() => {
+            const game = window.__game;
+            game.setGodmode(true);
+            const rooms = new Map(game.getRooms().map((room) => [room.id, room]));
+            const colliders = game.getColliders();
+            const solid = colliders.filter((collider) => collider.type !== "hull-shell");
+            // free for a body of radius r: on the floor and r away from every collider
+            const free = (x, z, r) => game.isWalkable(x, z)
+                && solid.every((c) => Math.max(c.minX - x, 0, x - c.maxX) ** 2 + Math.max(c.minZ - z, 0, z - c.maxZ) ** 2 >= r * r);
+            const roomOf = (x, z) => [...rooms.values()].find((room) => room.zone === "room" && x > room.bounds.minX && x < room.bounds.maxX && z > room.bounds.minZ && z < room.bounds.maxZ) ?? null;
+            let spot = null;
+            for (const c of colliders) {
+                if (spot || c.type === "wall" || String(c.type).startsWith("door") || !c.blocksSight) continue;
+                const room = roomOf(c.cx, c.cz);
+                if (!room || room.isBoss || room.isStart) continue;
+                const w = c.maxX - c.minX;
+                const d = c.maxZ - c.minZ;
+                const axis = w >= d ? { x: 0, z: 1, half: d / 2 } : { x: 1, z: 0, half: w / 2 };
+                for (const side of [1, -1]) {
+                    const A = { x: c.cx + axis.x * side * (axis.half + 1.3), z: c.cz + axis.z * side * (axis.half + 1.3) };
+                    const B = { x: c.cx - axis.x * side * (axis.half + 1.6), z: c.cz - axis.z * side * (axis.half + 1.6) };
+                    if (!free(A.x, A.z, 0.9) || !free(B.x, B.z, 0.6)) continue;
+                    if (roomOf(A.x, A.z) !== room || roomOf(B.x, B.z) !== room) continue;
+                    const probe = game.probeHearing(B, A);
+                    if (probe.lineOfSight) continue;
+                    // a real detour on foot, yet the same space: the hearing takes the straight line (hotfix AI-2)
+                    if (!(probe.pathDistance >= 6 && probe.pathDistance <= 20)) continue;
+                    spot = { A, B, prop: c.type, straight: probe.euclid, sound: probe.soundDistance, walk: probe.pathDistance };
+                    break;
+                }
+            }
+            if (!spot) return null;
+            game.setPlayerPos(spot.B.x, spot.B.z);
+            // its back to the shelf, idle
+            const id = game.spawnEnemyForTest("crawler", spot.A.x, spot.A.z, { calmMode: "idle", heading: Math.atan2(spot.A.x - spot.B.x, spot.A.z - spot.B.z) });
+            const read = () => game.getEnemies().find((enemy) => enemy.id === id);
+            let noticed = null;
+            let investigating = null;
+            let reached = null;
+            let stand = 0;
+            let longestStand = 0;
+            for (let frame = 1; frame <= 20 * 20 && reached === null; frame += 1) {
+                game.tickGame(1 / 20);
+                const enemy = read();
+                const t = frame / 20;
+                const distance = Math.hypot(enemy.position.x - spot.B.x, enemy.position.z - spot.B.z);
+                if (noticed === null && enemy.awareness >= 0.3) noticed = t;
+                if (investigating === null && ["investigate", "chase", "engage"].includes(enemy.aiSub)) investigating = t;
+                if (distance <= 2.2) reached = t;
+                const seeking = enemy.aiSub === "investigate" || enemy.aiSub === "chase";
+                stand = seeking && enemy.speed < 0.15 && !enemy.attack ? stand + 1 : 0;
+                longestStand = Math.max(longestStand, stand);
+                if (enemy.insideCollider) return { spot, error: `inside a collider at ${t}` };
+            }
+            const enemy = read();
+            return { spot, noticed, investigating, reached, longestStand: longestStand / 20, final: { aiSub: enemy.aiSub, awareness: enemy.awareness } };
+        });
+        expect(result, `S${level}: a shelf with a free spot on both sides`).toBeTruthy();
+        expect(result.error ?? null, `S${level}`).toBeNull();
+        expect(result.spot.straight).toBeLessThan(5); // within the proximity range
+        expect(result.spot.sound, `S${level}: sound over the shelf`).toBeCloseTo(result.spot.straight, 1);
+        expect(result.noticed, `S${level}: never noticed (${JSON.stringify(result.final)})`).not.toBeNull();
+        expect(result.noticed).toBeLessThan(6);
+        expect(result.investigating, `S${level}: never investigated`).not.toBeNull();
+        expect(result.investigating).toBeLessThan(9);
+        expect(result.reached, `S${level}: never reached the player (${JSON.stringify(result.final)})`).not.toBeNull();
+        expect(result.reached).toBeLessThan(18);
+        expect(result.longestStand, `S${level}: stood while seeking`).toBeLessThan(1.5);
+    }
+});
+
+// AI-3: a boss that lost sight of the player chased the last known position for 3 s, looked at
+// it and went idle for good; side corridors (3 m) were closed to every boss body.
+test("AI9 a boss follows the player out of sight and never goes calm", async ({ page }) => {
+    test.setTimeout(180_000);
+    await openTestGame(page);
+    for (const level of [1, 3]) {
+        await page.evaluate((number) => window.__game.skipToLevel(number, { spawnEnemies: true }), level);
+        const result = await page.evaluate(() => {
+            const game = window.__game;
+            game.setGodmode(true);
+            game.tickGame(3.5);
+            game.clearLivingEnemies();
+            game.tickGame(0.05);
+            // the escort is not what is tested
+            game.getEnemies().forEach((enemy) => {
+                if (!game.getBossState().bosses.some((boss) => boss.type === enemy.type)) game.damageEnemyForTest(enemy.id, 1e6);
+            });
+            const arena = game.getRooms().find((room) => room.isBoss);
+            const rooms = game.getRooms();
+            const boss = () => game.getEnemies().find((enemy) => game.getBossState().bosses.some((item) => item.type === enemy.type));
+            const id = boss().id;
+            const free = (x, z) => game.isWalkable(x, z) && !game.isInsideAnyCollider({ x, y: 0, z });
+            // the fight starts inside the arena: the player in sight, a hit for sure
+            let inside = null;
+            for (let r = 5; r <= 9 && !inside; r += 1) {
+                for (let a = 0; a < 12 && !inside; a += 1) {
+                    const x = arena.center.x + Math.cos((a * Math.PI) / 6) * r;
+                    const z = arena.center.z + Math.sin((a * Math.PI) / 6) * r;
+                    if (free(x, z) && game.losForTest({ x, z }, arena.center)) inside = { x, z };
+                }
+            }
+            game.setPlayerPos(inside.x, inside.z);
+            game.tickGame(1);
+            game.damageEnemyForTest(id, 5);
+            game.tickGame(2);
+            const started = boss().aiSub;
+            // a corridor spot 25–45 m on foot from the boss that it cannot see
+            let goal = null;
+            let best = Infinity;
+            for (const room of rooms) {
+                if (room.zone === "room" || room.isBoss) continue;
+                const point = room.anchor;
+                if (!free(point.x, point.z)) continue;
+                const here = boss().position;
+                const probe = game.probeHearing({ x: here.x, z: here.z }, point);
+                if (probe.lineOfSight || !(probe.pathDistance >= 25 && probe.pathDistance <= 45)) continue;
+                const score = Math.abs(probe.pathDistance - 32);
+                if (score < best) {
+                    best = score;
+                    goal = { x: point.x, z: point.z, walk: probe.pathDistance, room: room.id };
+                }
+            }
+            if (!goal) return { error: "no corridor spot 25–45 m away" };
+            game.setPlayerPos(goal.x, goal.z);
+            let reached = null;
+            const calm = new Set();
+            let moved = 0;
+            let last = { ...boss().position };
+            for (let frame = 1; frame <= 20 * 60 && reached === null; frame += 1) {
+                game.tickGame(1 / 20);
+                const enemy = boss();
+                if (["idle", "patrol", "wander", "dormant", "ambush", "search", "investigate", "suspicious"].includes(enemy.aiSub)) calm.add(enemy.aiSub);
+                moved += Math.hypot(enemy.position.x - last.x, enemy.position.z - last.z);
+                last = { ...enemy.position };
+                if (Math.hypot(enemy.position.x - goal.x, enemy.position.z - goal.z) <= 5) reached = frame / 20;
+                if (enemy.insideCollider) return { error: `boss inside a collider at ${frame / 20}` };
+            }
+            return { type: boss().type, started, goal, reached, calm: [...calm], moved, final: boss().aiSub };
+        });
+        expect(result.error ?? null, `S${level}`).toBeNull();
+        expect(["chase", "engage"], `S${level}`).toContain(result.started);
+        expect(result.calm, `S${level}: the boss gave up (${result.final})`).toEqual([]);
+        expect(result.reached, `S${level}: ${result.type} never came within 5 m (walked ${result.moved} m, ${result.final})`).not.toBeNull();
+        // ≈ 30 m at 4.4–5.6 m/s with corners: well under half a minute
+        expect(result.reached).toBeLessThan(25);
+    }
+});
+
+// AI-3, second pass: a direct chase led the boss onto floor outside the graph of its body (a
+// strip between the machine and a pillar of the S3 arena), and the player could stand on such
+// floor too. There the boss "held" at its own node for good, 6–9 m from a player in plain sight.
+test("AI10 a boss in its fight strikes the player at every spot of the arena", async ({ page }) => {
+    test.setTimeout(240_000);
+    await openTestGame(page);
+    for (const [level, sealed] of [[3, false], [3, true], [6, true]]) {
+        await page.evaluate((number) => window.__game.skipToLevel(number, { spawnEnemies: true }), level);
+        const result = await page.evaluate((seal) => {
+            const game = window.__game;
+            game.setGodmode(true);
+            game.tickGame(3.5);
+            const arena = game.getRooms().find((room) => room.isBoss);
+            const b = arena.bounds;
+            const colliders = game.getColliders();
+            const solid = colliders.filter((collider) => collider.type !== "hull-shell");
+            const free = (x, z, r = 0.5) => game.isWalkable(x, z)
+                && solid.every((c) => Math.max(c.minX - x, 0, x - c.maxX) ** 2 + Math.max(c.minZ - z, 0, z - c.maxZ) ** 2 >= r * r);
+            const inArena = (x, z) => x > b.minX && x < b.maxX && z > b.minZ && z < b.maxZ;
+            const pick = (x, z) => {
+                for (let r = 0; r <= 2.5; r += 0.25) {
+                    for (let a = 0; a < 16; a += 1) {
+                        const px = x + Math.cos((a * Math.PI) / 8) * r;
+                        const pz = z + Math.sin((a * Math.PI) / 8) * r;
+                        if (inArena(px, pz) && free(px, pz)) return { x: px, z: pz };
+                    }
+                }
+                return null;
+            };
+            const centre = pick(arena.center.x, arena.center.z + 4);
+            if (seal) {
+                // the designed way in: terminal, then the arena locks behind the player
+                if (!game.activateTerminalForTest()) return { error: "terminal not activated" };
+                game.tickGame(0.2);
+                game.setPlayerPos(centre.x, centre.z);
+                game.tickGame(2);
+                if (!game.getObjectives()?.arenaSealed) return { error: "arena not sealed" };
+            } else {
+                // the sector cleared first: the boss comes into an open arena
+                game.clearLivingEnemies();
+                game.tickGame(0.05);
+                game.setPlayerPos(centre.x, centre.z);
+            }
+            const isBoss = (enemy) => game.getBossState().bosses.some((boss) => boss.type === enemy.type);
+            const bosses = () => game.getEnemies().filter((enemy) => isBoss(enemy) && !enemy.state);
+            // the escort is not what is tested
+            game.getEnemies().forEach((enemy) => {
+                if (!isBoss(enemy)) game.damageEnemyForTest(enemy.id, 1e6);
+            });
+            for (let frame = 0; frame < 15 * 20 && !bosses().some((enemy) => enemy.attack); frame += 1) {
+                if (frame === 20) bosses().forEach((enemy) => game.damageEnemyForTest(enemy.id, 5));
+                game.tickGame(1 / 20);
+            }
+            if (!bosses().length) return { error: "no walking boss" };
+            // spots: beside every prop of the arena (the strips), the corners, the wall middles, by the doors
+            const spots = [];
+            const add = (name, x, z) => {
+                const p = pick(x, z);
+                if (p && !spots.some((q) => Math.hypot(q.x - p.x, q.z - p.z) < 1.5)) spots.push({ name, ...p });
+            };
+            colliders.forEach((c) => {
+                if (c.type === "wall" || String(c.type).startsWith("door") || c.type === "hull-shell" || !inArena(c.cx, c.cz)) return;
+                add(`${c.type} W`, c.minX - 0.8, c.cz);
+                add(`${c.type} E`, c.maxX + 0.8, c.cz);
+                add(`${c.type} N`, c.cx, c.minZ - 0.8);
+                add(`${c.type} S`, c.cx, c.maxZ + 0.8);
+            });
+            add("corner NW", b.minX + 0.8, b.minZ + 0.8);
+            add("corner NE", b.maxX - 0.8, b.minZ + 0.8);
+            add("corner SE", b.maxX - 0.8, b.maxZ - 0.8);
+            add("corner SW", b.minX + 0.8, b.maxZ - 0.8);
+            add("wall W", b.minX + 0.8, arena.center.z);
+            add("wall E", b.maxX - 0.8, arena.center.z);
+            game.getDoors().filter((door) => door.a === arena.id || door.b === arena.id).forEach((door) => {
+                const dx = Math.abs(door.x - arena.center.x) > Math.abs(door.z - arena.center.z) ? Math.sign(door.x - arena.center.x) : 0;
+                const dz = dx ? 0 : Math.sign(door.z - arena.center.z);
+                add(`${door.id} inside`, door.x - dx * 1.4, door.z - dz * 1.4);
+                add(`${door.id} side`, door.x - dx * 1.2 + (dx ? 0 : 3), door.z - dz * 1.2 + (dx ? 3 : 0));
+            });
+            const quiet = [];
+            let outside = 0;
+            let embedded = 0;
+            for (const spot of spots.slice(0, 16)) {
+                game.setPlayerPos(spot.x, spot.z);
+                let attacks = 0;
+                let nearest = Infinity;
+                const was = new Map();
+                for (let frame = 0; frame < 15 * 20; frame += 1) {
+                    game.tickGame(1 / 20);
+                    bosses().forEach((enemy) => {
+                        if (enemy.attack && !was.get(enemy.id)) attacks += 1;
+                        was.set(enemy.id, Boolean(enemy.attack));
+                        nearest = Math.min(nearest, Math.hypot(enemy.position.x - spot.x, enemy.position.z - spot.z));
+                        if (seal && enemy.roomId && enemy.roomId !== arena.id) outside += 1;
+                        if (enemy.insideCollider) embedded += 1;
+                    });
+                }
+                if (attacks === 0) quiet.push(`${spot.name} (${spot.x.toFixed(1)}, ${spot.z.toFixed(1)}): nearest ${nearest.toFixed(1)} m`);
+            }
+            return { type: bosses()[0].type, spots: spots.length, quiet, outside, embedded };
+        }, sealed);
+        const label = `S${level}${sealed ? " sealed" : ""}`;
+        expect(result.error ?? null, label).toBeNull();
+        expect(result.spots, label).toBeGreaterThanOrEqual(8);
+        // before: S3 open: the strips by the machine; S3 sealed: 10 of 11 spots; S6 sealed: the corner between two locked doors
+        expect(result.quiet, `${label} ${result.type}: no attack in 15 s at ${result.quiet.join("; ")}`).toEqual([]);
+        expect(result.outside, `${label}: a boss left the sealed arena`).toBe(0);
+        expect(result.embedded, `${label}: a boss inside a collider`).toBe(0);
+    }
+});
+
+// AI-2, second pass: a spitter that walked round a prop met the player under its minimum range
+// (3 m), could not step back (a shelf behind it) and stood in ENGAGE without attacking for good.
+test("AI11 a spitter that meets the player at close quarters attacks", async ({ page }) => {
+    test.setTimeout(180_000);
+    await openTestGame(page);
+    for (const level of [5, 9]) {
+        await page.evaluate((number) => window.__game.skipToLevel(number), level);
+        const result = await page.evaluate(() => {
+            const game = window.__game;
+            game.setGodmode(true);
+            const rooms = game.getRooms();
+            const colliders = game.getColliders();
+            const solid = colliders.filter((collider) => collider.type !== "hull-shell");
+            const free = (x, z, r) => game.isWalkable(x, z)
+                && solid.every((c) => Math.max(c.minX - x, 0, x - c.maxX) ** 2 + Math.max(c.minZ - z, 0, z - c.maxZ) ** 2 >= r * r);
+            const roomOf = (x, z) => rooms.find((room) => room.zone === "room" && x > room.bounds.minX && x < room.bounds.maxX && z > room.bounds.minZ && z < room.bounds.maxZ) ?? null;
+            // The spitter's body (radius 0.64 m in motion) can walk a → b inside the room: breadth-first
+            // over a 0.5 m lattice. (A pocket behind a gap of 1.0–1.3 m is the player's hiding place:
+            // the spitter goes as close as it gets and searches around, which is not what is tested.)
+            const bodyWay = (room, a, b) => {
+                const cell = 0.5;
+                const cols = Math.ceil((room.bounds.maxX - room.bounds.minX) / cell);
+                const rows = Math.ceil((room.bounds.maxZ - room.bounds.minZ) / cell);
+                const at = (x, z) => Math.floor((z - room.bounds.minZ) / cell) * cols + Math.floor((x - room.bounds.minX) / cell);
+                const seen = new Uint8Array(cols * rows);
+                const goal = at(b.x, b.z);
+                const queue = [at(a.x, a.z)];
+                seen[queue[0]] = 1;
+                for (let head = 0; head < queue.length; head += 1) {
+                    const k = queue[head];
+                    if (k === goal) return true;
+                    const c = k % cols;
+                    const r = (k - c) / cols;
+                    for (const [dc, dr] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+                        const cc = c + dc;
+                        const rr = r + dr;
+                        if (cc < 0 || rr < 0 || cc >= cols || rr >= rows || seen[rr * cols + cc]) continue;
+                        seen[rr * cols + cc] = 1;
+                        const x = room.bounds.minX + (cc + 0.5) * cell;
+                        const z = room.bounds.minZ + (rr + 0.5) * cell;
+                        if (rr * cols + cc === goal || free(x, z, 0.7)) queue.push(rr * cols + cc);
+                    }
+                }
+                return false;
+            };
+            // the enemy 3.75 m from the player diagonally across the corner of a sight-blocking prop, one per room
+            const offsets = [[-2.25, -3], [2.25, -3], [-2.25, 3], [2.25, 3], [3, 2.25], [3, -2.25], [-3, 2.25], [-3, -2.25]];
+            const cases = [];
+            const used = new Set();
+            for (const c of colliders) {
+                if (cases.length >= 5) break;
+                if (c.type === "wall" || String(c.type).startsWith("door") || !c.blocksSight) continue;
+                let found = null;
+                for (let i = 0; i < 16 && !found; i += 1) {
+                    const angle = (i / 16) * Math.PI * 2;
+                    const A = {
+                        x: Math.round((c.cx + Math.cos(angle) * ((c.maxX - c.minX) / 2 + 1.3)) * 4) / 4,
+                        z: Math.round((c.cz + Math.sin(angle) * ((c.maxZ - c.minZ) / 2 + 1.3)) * 4) / 4,
+                    };
+                    const room = roomOf(A.x, A.z);
+                    if (!room || room.isBoss || room.isStart || used.has(room.id) || !free(A.x, A.z, 0.9)) continue;
+                    for (const [ox, oz] of offsets) {
+                        const B = { x: A.x + ox, z: A.z + oz };
+                        if (roomOf(B.x, B.z) !== room || !free(B.x, B.z, 0.6)) continue;
+                        const probe = game.probeHearing(B, A);
+                        if (probe.lineOfSight || !(probe.pathDistance <= 14) || !bodyWay(room, A, B)) continue;
+                        found = { A, B, room: room.id, prop: c.type, walk: probe.pathDistance };
+                        break;
+                    }
+                }
+                if (!found) continue;
+                used.add(found.room);
+                cases.push(found);
+            }
+            const slow = [];
+            for (const item of cases) {
+                game.setPlayerPos(item.B.x, item.B.z);
+                const id = game.spawnEnemyForTest("spitter", item.A.x, item.A.z, { calmMode: "idle", heading: Math.atan2(item.A.x - item.B.x, item.A.z - item.B.z) });
+                const read = () => game.getEnemies().find((enemy) => enemy.id === id);
+                let attackAt = null;
+                let engaged = 0; // seconds in ENGAGE in a row without an attack and without moving
+                let longest = 0;
+                let nearest = Infinity;
+                for (let frame = 1; frame <= 30 * 20; frame += 1) {
+                    game.tickGame(1 / 20);
+                    const enemy = read();
+                    if (!enemy) break;
+                    if (attackAt === null && enemy.attack) attackAt = frame / 20;
+                    nearest = Math.min(nearest, Math.hypot(enemy.position.x - item.B.x, enemy.position.z - item.B.z));
+                    engaged = enemy.aiSub === "engage" && !enemy.attack && enemy.speed < 0.15 ? engaged + 1 / 20 : 0;
+                    longest = Math.max(longest, engaged);
+                }
+                if (attackAt === null || attackAt > 20 || longest > 6) {
+                    slow.push(`${item.room} ${item.prop}: attack ${attackAt === null ? "never" : `${attackAt} s`}, stood ${longest.toFixed(1)} s in ENGAGE, nearest ${nearest.toFixed(1)} m`);
+                }
+                game.damageEnemyForTest(id, 1e6);
+                game.tickGame(3.5); // the acid is gone before the next case
+            }
+            return { cases: cases.length, slow };
+        });
+        expect(result.cases, `S${level}`).toBeGreaterThanOrEqual(3);
+        // before: 6 of 28 such spitters never attacked in 30 s (4 stood 11.6–17.2 s under 2.4 m from the player)
+        expect(result.slow, `S${level}: ${result.slow.join("; ")}`).toEqual([]);
+    }
+});

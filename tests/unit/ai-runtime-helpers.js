@@ -65,15 +65,16 @@ export function stationWorld(level, { seed = FIXED_TEST_SEED + level - 1, noise 
 }
 
 /**
- * A v7 manager on a v7 sector with a fake player at the start. tick(seconds, each?)
+ * A v7 manager on a v7 sector (options.seed: another station than the test-mode one) with a
+ * fake player at the start. tick(seconds, each?)
  * steps it at 60 Hz like GameLoop.step (noise.time follows the clock) and drives the
  * door runtime like the "doors" system.
  */
-export async function createRuntime(level, { spawn = true, perception = true } = {}) {
+export async function createRuntime(level, { spawn = true, perception = true, seed = FIXED_TEST_SEED + level - 1 } = {}) {
     const { EnemyManagerV7 } = await import("../../app/static/js/ai/runtime/enemy-manager.js");
     const scene = new THREE.Scene();
     const noise = new NoiseBus();
-    const world = stationWorld(level, { noise });
+    const world = stationWorld(level, { noise, seed });
     const ctx = { noise, bus: new EventBus({ rethrow: true }), flags: { test: true }, scene };
     const player = {
         active: true,
@@ -92,7 +93,7 @@ export async function createRuntime(level, { spawn = true, perception = true } =
         },
     };
     const manager = new EnemyManagerV7(scene, LEVEL_CONFIGS[level - 1], world, "low", null, {}, ctx);
-    manager.levelSeed = FIXED_TEST_SEED + level - 1;
+    manager.levelSeed = seed;
     manager.setPerceptionEnabled(perception);
     if (spawn) manager.start();
     let time = 0;

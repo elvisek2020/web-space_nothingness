@@ -10,6 +10,13 @@
 // (render/quality-detect.js), adaptive render scale (render/adaptive-resolution.js),
 // AO only above aoMinRenderScale, one FogExp2 + background for the whole session and a
 // far plane that follows the fog.
+//
+// REN-1 (hotfix v7.1): a new pixel ratio reallocates the canvas, and the browser presents a
+// reallocated canvas as it is: empty, i.e. one black frame. The adaptive resolution decides
+// after a frame was drawn (game/loop.js#_measure → sampleFrame), so its scale is only noted
+// (_pendingScale) and applied by the next render() right before it draws. `needsRedraw` is
+// true from any reallocation of the canvas until the next draw; the game loop never lets the
+// frame cap skip such a frame.
 import * as THREE from "three";
 import { EffectComposer } from "three/addons/postprocessing/EffectComposer.js";
 import { RenderPass } from "three/addons/postprocessing/RenderPass.js";
@@ -121,6 +128,13 @@ export class RenderingPipeline {
         this.aoEnabled = true;
         /** A4: the far plane follows the fog (debug top-down camera turns it off). */
         this.autoFar = false;
+        /** REN-1: scale chosen by the adaptive resolution, applied by the next render(); null = none. */
+        this._pendingScale = null;
+        /** REN-1: the canvas was reallocated (it is empty) and nothing has been drawn into it yet. */
+        this.needsRedraw = false;
+        /** REN-1: canvas reallocations and applied render scale changes (test API, measurements). */
+        this.canvasResizes = 0;
+        this.scaleChanges = 0;
 
         this.renderer = new THREE.WebGLRenderer({
             canvas,
@@ -258,6 +272,13 @@ export class RenderingPipeline {
         }
         this.renderer.setSize(width, height, false);
         this.composer?.setSize(width, height);
+        this._canvasReallocated();
+    }
+
+    /** REN-1: the canvas lost its content; the next frame must be drawn (see needsRedraw). */
+    _canvasReallocated() {
+        this.needsRedraw = true;
+        this.canvasResizes = (this.canvasResizes ?? 0) + 1;
     }
 
     /** Whether the post chain has an ambient occlusion pass that can be switched. */
@@ -309,6 +330,7 @@ export class RenderingPipeline {
         // EffectComposer.setPixelRatio resizes both targets and the passes (size only:
         // format and samples stay, 01 §4.1 rule 7).
         this.composer?.setPixelRatio(this.pixelRatio);
+        this._canvasReallocated();
     }
 
     _setScale(scale) {
@@ -316,6 +338,7 @@ export class RenderingPipeline {
         const next = Math.round(Math.min(range.max, Math.max(range.min, scale)) * 1000) / 1000;
         if (next === this.renderScale) return next;
         this.renderScale = next;
+        this.scaleChanges = (this.scaleChanges ?? 0) + 1;
         this._applyPixelRatio();
         this._updateAo();
         return next;
@@ -330,6 +353,7 @@ export class RenderingPipeline {
     setRenderScale(scale) {
         const value = Number(scale);
         if (!Number.isFinite(value)) return this.renderScale;
+        this._pendingScale = null;
         const next = this._setScale(value);
         this.adaptive?.reset(next);
         return next;
@@ -337,11 +361,15 @@ export class RenderingPipeline {
 
     /**
      * One rendered frame interval while playing (game/loop.js): the adaptive resolution
-     * may change the render scale. No allocation.
+     * may choose another render scale. No allocation.
+     *
+     * REN-1: the call comes after the frame was drawn, so the scale is NOT applied here
+     * (a reallocated canvas is presented empty: one black frame per change). It waits in
+     * _pendingScale for the next render(), which resizes and draws in the same task.
      * @param {number} intervalMs
      * @param {number} nowS
      * @param {number} [targetIntervalMs] the frame pacing's cadence (k vsyncs × refresh, PERF-1)
-     * @returns {boolean} true when the scale changed
+     * @returns {boolean} true when the scale will change with the next frame
      */
     sampleFrame(intervalMs, nowS, targetIntervalMs) {
         const adaptive = this.adaptive;
@@ -351,8 +379,21 @@ export class RenderingPipeline {
             adaptive.setTargetInterval(targetIntervalMs);
         }
         if (!adaptive.sample(intervalMs, nowS)) return false;
+        this._pendingScale = adaptive.scale;
+        return this._pendingScale !== this.renderScale;
+    }
+
+    /**
+     * REN-1: applies the scale the adaptive resolution chose after the previous frame.
+     * render() calls it before drawing, so the reallocated canvas is filled in the same task.
+     * @returns {boolean} true when the render scale changed
+     */
+    applyPendingScale() {
+        const pending = this._pendingScale;
+        this._pendingScale = null;
+        if (!Number.isFinite(pending)) return false;
         const before = this.renderScale;
-        return this._setScale(adaptive.scale) !== before;
+        return this._setScale(pending) !== before;
     }
 
     _syncCameraFar() {
@@ -364,11 +405,14 @@ export class RenderingPipeline {
     }
 
     render(delta = 0) {
+        // REN-1: a pending render scale is applied here, right before the draw fills the canvas.
+        if (Number.isFinite(this._pendingScale)) this.applyPendingScale();
         if (this.autoFar) this._syncCameraFar();
         this.renderer.info.reset();
         if (this.composer) this.composer.render(delta);
         else if (this.directLook) this._renderDirectLook();
         else this.renderer.render(this.scene, this.camera);
+        this.needsRedraw = false;
     }
 
     /** Look without a composer (R-A12, R-A13): exposure, camera effects, viewmodel pass. */
@@ -433,6 +477,10 @@ export class RenderingPipeline {
             shadows: this.renderer.shadowMap.enabled,
             pixelRatio: this.pixelRatio,
             renderScale: this.renderScale,
+            pendingScale: Number.isFinite(this._pendingScale) ? this._pendingScale : null,
+            needsRedraw: Boolean(this.needsRedraw),
+            canvasResizes: this.canvasResizes ?? 0,
+            scaleChanges: this.scaleChanges ?? 0,
             pipeline: "v7",
             tier: this.tier,
             msaaSamples: this.composer ? this.profile.msaaSamples : 0,

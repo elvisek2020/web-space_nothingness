@@ -10,6 +10,7 @@
   <link rel="stylesheet" href="{{ url_for('static', path='css/game.css') }}?v={{ app_version }}">
   <link rel="stylesheet" href="{{ url_for('static', path='css/hud-minimap.css') }}?v={{ app_version }}">
   <link rel="stylesheet" href="{{ url_for('static', path='css/hud-fx.css') }}?v={{ app_version }}">
+  <link rel="stylesheet" href="{{ url_for('static', path='css/dialog.css') }}?v={{ app_version }}">
   <script src="{{ url_for('static', path='libs/htmx.min.js') }}?v={{ app_version }}" defer></script>
   <script type="importmap" nonce="{{ request.state.csp_nonce }}">
     {
@@ -289,5 +290,17 @@
       <button id="mobile-continue" class="btn btn-outline" type="button">Přesto pokračovat</button>
     </div>
   </div>
+
+  <dialog id="confirm-dialog" class="confirm-dialog" role="alertdialog" aria-modal="true"
+          aria-labelledby="confirm-dialog-title" aria-describedby="confirm-dialog-text">
+    <div class="game-card confirm-card">
+      <h2 id="confirm-dialog-title"></h2>
+      <p id="confirm-dialog-text"></p>
+      <div class="confirm-actions">
+        <button id="confirm-dialog-cancel" class="btn btn-primary btn-large" type="button"></button>
+        <button id="confirm-dialog-accept" class="btn btn-outline btn-large btn-danger" type="button"></button>
+      </div>
+    </div>
+  </dialog>
 </body>
 </html>

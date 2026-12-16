@@ -1,5 +1,31 @@
 # Changelog
 
+## v7.1 — 2026-12-16 · opravy z hraní: dialogy, mapa, probliknutí, odlesky a nepřátelé
+
+### 🐛 Opravy z hraní
+- **Dialogy**: otázky „Vzdát misi?“ a „Opustit rozehranou misi?“ se ptají ve vlastním modálním dialogu hry místo okna prohlížeče. Hra pod ním zůstává pozastavená, na nic pod ním nejde kliknout a klávesy hry přes něj neprojdou. Esc otázku zruší a vrátí tě na pauzu, výchozí volba je „Zůstat v misi“. Dialog u vzdání předem řekne, jestli se skóre uloží, a dvojklik na „Vzdát misi“ už misi omylem nepotvrdí.
+- **Mapa**: senzor pohybu na minimapě ani velká mapa neukazují vetřelce v prostorech, které nemáš prozkoumané, a to ani po stažení plánu z terminálu (místnosti s „?“). Tečka se objeví, až do místnosti vejdeš nebo do ní nahlédneš otevřenými dveřmi. Vetřelec ve ventilaci se nekreslí, pípání senzoru tě varuje dál. Značky „Poslední vetřelci“ při dočišťování sektoru zůstávají vidět všude, aby se dočištění nezaseklo.
+- **Probliknutí do černa**: když hra měnila rozlišení podle výkonu, ukázala na jeden snímek prázdnou obrazovku. Rozlišení se teď mění těsně před vykreslením snímku.
+- **Ztmavnutí u dveří**: místnost, do které vběhneš, má hlavní světlo rozsvícené už při vstupu. Světla se na nová svítidla stěhují postupně, ne všechna naráz. Poškozené svítidlo, které je v místnosti jediné, už nezhasne celý obraz: dál bliká, ale místnost drží aspoň 72 % světla. Baterka se u otevírajících se dveří zbytečně netlumí.
+- **Odlesky v oknech**: odrazy světel a baterky ve skle jsou jemné, bez bílých skvrn a záře kolem nich. Hvězdy a planeta za oknem jsou vidět stejně jako dřív.
+
+### 👾 Nepřátelé
+- **Bossové chodí po zemi**: při pronásledování a útoku se už nezvedají do výšky hlavy.
+- **Boss tě nepustí**: kdo s tebou začal bojovat, jde za tebou chodbami i za roh. Kam se tělem nevejde, dojde co nejblíž a čeká čelem k tobě. Sud v chodbě obejde a v zamčené aréně není bezpečné místo u dveří ani v rohu. Alfa, Štítonoš a Zmutovaný plivač projdou i 3 m širokými chodbami, Matka lovců po prvním skoku loví po zemi.
+- **Regál už není úkryt**: vetřelec, kterému zmizíš za regál, bedny, lůžko nebo konzoli, překážku obejde a dojde k tobě. Na pár metrů tě vycítí i bez výhledu a výstřel v místnosti slyší všichni v ní. Po ztrátě stopy místnost prochází, místo aby se otáčel na místě.
+- Plivač, kterému stojíš u těla, couvne tam, odkud na tebe vidí, nebo plivne zblízka; stejně Zmutovaný plivač a Královna.
+- Klidoví vetřelci víc popocházejí. Nezasekne je průchod zamčených dveří arény, zeď u místa zrození ani dveře, které si sami otevřeli.
+
+### Známá omezení
+- Do úzkých kapes za regály (mezera 1,0–1,3 m) projde hráč a plazivec, lovec a plivač ne: dojdou co nejblíž a hledají okolo.
+- Královna má tělo široké 3 m a mimo arénu projde jen širokými chodbami.
+
+### 🛠️ Vývoj
+- Regresní testy pro každý z nálezů: unit `ai-hotfix-v71`, `ai-grid-path`, `ui-dialog` a rozšířené testy poolu světel, baterky, skla a smyčky (96 souborů, 1 784 testů); E2E chůze dveřmi se změnami rozlišení (REN-1, high i low), sklo s jedním programem (REN-2), modální dialog (UI-M1) a nepřítel za rekvizitou (AI11); celkem 92 E2E testů.
+- Pravidlo zdrojového kódu `nativeDialog` hlídá, že se `confirm`, `alert` ani `prompt` nevrátí.
+- Testovací API: `requestAdaptiveScaleForTest(scale)`; `getMinimapState()` vrací skryté a viditelné kontakty a odhalené místnosti, `getRenderStats().lightPool` stav slotů.
+- README: záloha databáze při aktualizaci přes Python (server nemá CLI `sqlite3`).
+
 ## v7 — 2026-12-16 · generovaná stanice, minimapa, nová AI a realistický vzhled
 
 ### ✨ Novinky ve hře

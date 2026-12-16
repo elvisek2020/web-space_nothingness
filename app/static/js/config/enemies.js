@@ -45,6 +45,13 @@ export const PERCEPTION = Object.freeze({
     damageAwareness: 0.9,
     damageError: 2,
     visitedWindow: 60,
+    // Proximity sense (hotfix AI-2): within presenceRange m in one space (no wall between;
+    // a shelf does not count) an enemy notices the player without seeing it: awareness
+    // + presenceGain × (1 − d / range) per second, at most the hearing cap. 3 m behind a
+    // shelf that is an investigation after ≈ 3 s, at 4.5 m after ≈ 11 s.
+    presenceRange: 5,
+    presenceGain: 0.6,
+    presenceRefresh: 0.4,
 });
 
 /** Per-type senses profile defaults (ENEMY_TYPES[type].senses overrides them). */
@@ -160,7 +167,9 @@ export const BRAIN_PROFILE_DEFAULTS = Object.freeze({
     sprint: null,
     // Calm mode "idle": after each idle period (2–6 s) a short wander with this chance
     // (shuffling around the home spot); 0 = stays put (feeding: swarm, dimmer).
-    idleWanderChance: 0.35,
+    // Hotfix AI-2: 0.35 → 0.75, an idle creature stood 11 s between two shuffles on average
+    // and read as frozen; now it moves on after ≈ 5 s.
+    idleWanderChance: 0.75,
     idleWanderRadius: 8,
 });
 
@@ -470,7 +479,6 @@ export const ENEMY_TYPES = Object.freeze({
         radius: 1.35,
         color: 0xff6a3d,
         boss: true,
-        jumper: true,
         visionRange: 28,
         visionAngleDeg: 120,
         hearingRange: 22,
@@ -491,7 +499,6 @@ export const ENEMY_TYPES = Object.freeze({
         radius: 1.5,
         color: 0xf14566,
         boss: true,
-        jumper: true,
         visionRange: 30,
         visionAngleDeg: 115,
         hearingRange: 24,
@@ -515,7 +522,6 @@ export const ENEMY_TYPES = Object.freeze({
         color: 0xffbd3d,
         boss: true,
         ranged: true,
-        jumper: true,
         burst: 3,
         visionRange: 32,
         visionAngleDeg: 100,
@@ -539,7 +545,6 @@ export const ENEMY_TYPES = Object.freeze({
         color: 0xe31b68,
         boss: true,
         ranged: true,
-        jumper: true,
         burst: 3,
         summons: true,
         visionRange: 34,

@@ -82,6 +82,11 @@ export class FlashlightController {
         this._ray = { t: 1, x: 0, z: 0, nx: 0, nz: 0, colliderType: null };
         /** Distance to the first surface along the beam up to FLASHLIGHT.bounce.range (Infinity beyond). */
         this.surfaceDistance = Infinity;
+        /**
+         * REN-1: distance to the first surface that stays in front of the beam: like
+         * surfaceDistance, but an unlocked door does not count (it opens for the player).
+         */
+        this.dimDistance = Infinity;
         /** Toe-in distance (m): where the cone axis meets the view axis. */
         this.convergeDistance = TARGET_DISTANCE;
         /** Bounce fill (hemisphere intensity, scene irradiance) and its target. */
@@ -293,18 +298,30 @@ export class FlashlightController {
      * from collision.raycastCircle (exact hit), else hasLineOfSight at FLASHLIGHT.near.steps
      * refined by bisection between the last free and the first blocked step; the floor from
      * the eye height. Infinity when nothing is nearer than near.range. No allocations.
+     *
+     * REN-1: also sets `dimDistance`, the distance the near-surface dimming works with. For a
+     * door it is the leaf itself (leafDistance), not the collision state: the collision calls
+     * a door closed below openness 0.6, whatever the beam really meets. The beam was dimmed
+     * while it already shone through the gap of an opening door, and it went to full power
+     * while the rising leaf of a hatch still stood in front of the lamp.
      */
     probeNearDistance() {
         const camera = this.ctx.camera;
-        const collision = this.ctx.level?.world?.collision ?? null;
+        const world = this.ctx.level?.world ?? null;
+        const collision = world?.collision ?? null;
+        this.dimDistance = Infinity;
         if (!camera) return Infinity;
         const near = FLASHLIGHT.near;
         const dir = this._direction;
         const horizontal = Math.hypot(dir.x, dir.z);
-        let distance = Infinity;
+        const hooks = near.doorLeaves === false ? null : world?.worldHooks?.doors ?? null;
+        const leaves = typeof hooks?.getOpenness === "function" && Array.isArray(world?.doors);
+        let floor = Infinity;
+        let wall = Infinity;
+        let doorHit = false;
         if (dir.y < -0.05) {
             const height = Math.max(0.2, GAME_CONFIG.player.height);
-            distance = height / -dir.y;
+            floor = height / -dir.y;
         }
         if (horizontal > 0.05) {
             const x = camera.position.x;
@@ -319,7 +336,8 @@ export class FlashlightController {
                 // the beam's centre passes over them.
                 if (collision.raycastCircle(x, z, x + ux * last, z + uz * last, 0.05, this._ray)) {
                     const t = Number.isFinite(this._ray.t) ? Math.min(1, Math.max(0, this._ray.t)) : 1;
-                    distance = Math.min(distance, (t * last) / horizontal);
+                    wall = (t * last) / horizontal;
+                    doorHit = this._ray.colliderType === "door";
                 }
             } else if (typeof collision?.hasLineOfSight === "function"
                 && !collision.hasLineOfSight(x, z, x + ux * last, z + uz * last, 0.05)) {
@@ -338,25 +356,82 @@ export class FlashlightController {
                     if (collision.hasLineOfSight(x, z, x + ux * mid, z + uz * mid, 0.05)) free = mid;
                     else blocked = mid;
                 }
-                distance = Math.min(distance, blocked / horizontal);
+                wall = blocked / horizontal;
             }
         }
-        return distance;
+        // With the leaves known the door hit of the collision is replaced by the leaf itself.
+        const leaf = leaves ? this.leafDistance(world.doors, hooks, near.range) : Infinity;
+        this.dimDistance = Math.min(floor, leaves && doorHit ? Infinity : wall, leaf);
+        return Math.min(floor, wall);
+    }
+
+    /**
+     * REN-1: distance along the beam to the leaf of a door that stands in it, Infinity when
+     * the beam passes (through the gap of a sliding door, under the leaf of a hatch) or meets
+     * no door within `reach`. The leaves are where world/doors.js#writeLeaf draws them:
+     * sliding doors have two leaves of width / 2 + 0.04 m that move apart by
+     * openness × (width / 2 + 0.06); a hatch has one leaf that rises by openness × 0.98 × height.
+     * No allocations (≈ 50 doors, every near.probeFrames frames).
+     * @param {Array<{id:string, x:number, z:number, width:number, height:number, axis:"x"|"z", kind?:string, variant?:string}>} doors
+     * @param {{ getOpenness(id: string): number }} hooks worldHooks.doors
+     * @param {number} reach
+     * @returns {number}
+     */
+    leafDistance(doors, hooks, reach) {
+        const camera = this.ctx.camera;
+        const dir = this._direction;
+        const ox = camera.position.x;
+        const oy = camera.position.y;
+        const oz = camera.position.z;
+        let best = Infinity;
+        for (let index = 0; index < doors.length; index += 1) {
+            const door = doors[index];
+            if (door.kind === "open") continue;
+            const alongX = door.axis === "x"; // the opening lies along x, the leaves in the plane z = door.z
+            const toPlane = alongX ? door.z - oz : door.x - ox;
+            const speed = alongX ? dir.z : dir.x;
+            if (Math.abs(speed) < 1e-4) continue;
+            const t = toPlane / speed; // dir is a unit vector: metres along the beam
+            if (!(t > 0) || t >= reach || t >= best) continue;
+            const offset = alongX ? ox + dir.x * t - door.x : oz + dir.z * t - door.z;
+            const half = (door.width ?? 0) / 2;
+            if (Math.abs(offset) > half) continue; // beside the opening: the wall (collision ray)
+            const height = door.height ?? 2.2;
+            const y = oy + dir.y * t;
+            if (y < 0 || y > height) continue; // floor or lintel: not the leaf
+            const openness = hooks.getOpenness(door.id);
+            if (door.variant === "hatch") {
+                if (y < openness * height * 0.98) continue; // under the rising leaf
+            } else if (Math.abs(offset) < openness * (half + 0.06) - 0.04) {
+                continue; // through the gap between the leaves
+            }
+            best = t;
+        }
+        return best;
     }
 
     _updateNear(dt) {
         const near = FLASHLIGHT.near;
         if (this._nearCountdown <= 0 || !(dt > 0)) {
             this._nearCountdown = near.probeFrames;
-            this.surfaceDistance = this.level > 0 ? this.probeNearDistance() : Infinity;
-            this.nearDistance = this.surfaceDistance < near.range ? this.surfaceDistance : Infinity;
+            if (this.level > 0) {
+                this.surfaceDistance = this.probeNearDistance();
+            } else {
+                this.surfaceDistance = Infinity;
+                this.dimDistance = Infinity;
+            }
+            this.nearDistance = this.dimDistance < near.range ? this.dimDistance : Infinity;
             const ratio = this.nearDistance / near.range;
             this._nearTarget = ratio >= 1 ? 1 : Math.max(near.min, Math.pow(ratio, FLASHLIGHT.decay ?? 2));
             if (!(dt > 0)) this.nearScale = this._nearTarget;
         }
         this._nearCountdown -= 1;
         if (dt > 0 && this.nearScale !== this._nearTarget) {
-            this.nearScale += (this._nearTarget - this.nearScale) * (1 - Math.exp(-near.rate * dt));
+            // REN-1: the beam recovers faster than it dims (near.rateUp): when the surface in
+            // front goes away (a door opened, the player turned from a wall) the far side must
+            // not stay underlit for a quarter of a second.
+            const rate = this._nearTarget > this.nearScale ? (near.rateUp ?? near.rate) : near.rate;
+            this.nearScale += (this._nearTarget - this.nearScale) * (1 - Math.exp(-rate * dt));
             if (Math.abs(this.nearScale - this._nearTarget) < 1e-3) this.nearScale = this._nearTarget;
         }
     }
@@ -431,6 +506,7 @@ export class FlashlightController {
             intensity: this.spot?.intensity ?? 0,
             nearScale: this.nearScale,
             surfaceDistance: Number.isFinite(this.surfaceDistance) ? this.surfaceDistance : null,
+            dimDistance: Number.isFinite(this.dimDistance) ? this.dimDistance : null,
             bounce: this.bounce,
         };
     }

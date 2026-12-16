@@ -47,8 +47,3 @@ export function limitArcPeak(startY, targetY, duration, gravity, ceilingY, margi
 export function bossGroundY(radius, floorY = 0) {
     return floorY + radius * 0.72;
 }
-
-export function clampBossJumpY(baseY, jumpPhase, amplitude, floorY, ceilingY, radius) {
-    const raw = baseY + Math.sin(jumpPhase * Math.PI * 2) * amplitude;
-    return clampBallisticY(raw, floorY, ceilingY, radius);
-}

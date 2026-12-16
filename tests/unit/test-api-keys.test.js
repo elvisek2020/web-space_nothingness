@@ -21,6 +21,8 @@ const REQUIRED = {
         "shootBarrel", "startSelfDestruct",
         // new in F0.9 (05 §3.8)
         "getLevelConfig", "getPhase",
+        // hotfix v7.1 (UI-M1): the pause screen without a pointer lock
+        "pauseForTest",
     ],
     world: [
         "getLayoutValidation", "getNavNodes", "walkToward", "walkNavPath", "isWalkable",
@@ -45,6 +47,8 @@ const REQUIRED = {
         "renderFrames",
         // stream A, F1 (05 §3.8, 01 §7)
         "prewarm", "getPerf", "resetPerf", "getLightPool", "unlockAllWeapons", "setRenderScale", "measureDrawCalls",
+        // hotfix v7.1 (REN-1): the adaptive resolution's deferred scale change
+        "requestAdaptiveScaleForTest",
     ],
     visuals: [
         // stream D, F1 (05 §3.8)

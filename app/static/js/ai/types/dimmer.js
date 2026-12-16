@@ -19,7 +19,7 @@ function flee(agent, ctx, d) {
     const graph = ctx.graph;
     if (ctx.now >= b.fleeCheckAt && ctx.tactics && agent.navNode >= 0 && player.node >= 0 && budgetDijkstra(ctx)) {
         b.fleeCheckAt = ctx.now + FLEE_RECHECK;
-        FLEE_OPTS.sizeClass = agent.sizeClass ?? 0;
+        FLEE_OPTS.sizeClass = agent.navClass ?? agent.sizeClass ?? 0;
         FLEE_OPTS.playerNode = player.node;
         FLEE_OPTS.playerRoom = player.room ?? -1;
         const result = ctx.tactics.retreatTarget(agent.navNode, FLEE_OPTS);

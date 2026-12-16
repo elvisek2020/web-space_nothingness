@@ -1,6 +1,7 @@
 // [A] Test API: renderer statistics, frame allocations, benchmark (05 §1.6, §3.8),
 // A2: prewarm, getPerf, resetPerf, getLightPool, unlockAllWeapons (05 §3.8, 01 §4.4).
 // A4: setRenderScale (01 §7) for the adaptive resolution path of the pipeline.
+// REN-1 (hotfix v7.1): requestAdaptiveScaleForTest drives the deferred scale change.
 // A5: renderFrames refreshes room visibility first, measureDrawCalls (N11), visibility stats.
 // The factory reads ctx only inside the methods (importable and creatable in Node).
 // getRenderStats().lightPool (A1) stays: getLightPool() returns the same object.
@@ -63,6 +64,13 @@ export function lightPoolState(ctx) {
         anchors: stats.anchors,
         assigned: stats.assigned,
         assignedAnchorIds: pool.getAssignedAnchorIds ? pool.getAssignedAnchorIds([]) : null,
+        // REN-1 (hotfix v7.1): the pool's focus (camera room, entry rooms), its key lights, the
+        // fade of every static slot, the lights' intensities and the floor of faulty fixtures.
+        focus: pool.focusState ? pool.focusState() : null,
+        keyAnchorIds: pool.getKeyAnchorIds ? pool.getKeyAnchorIds([]) : null,
+        slotFades: pool.getSlotFades ? pool.getSlotFades([]) : null,
+        staticIntensities: Array.isArray(pool.staticLights) ? pool.staticLights.map((light) => light.intensity) : null,
+        flickerFloor: stats.flickerFloor ?? null,
     };
 }
 
@@ -249,6 +257,31 @@ export function perfApi(ctx) {
             ctx.rendering.setRenderScale(scale);
             const stats = ctx.rendering.getStats();
             return { renderScale: stats.renderScale, pixelRatio: stats.pixelRatio, ssao: stats.ssao };
+        },
+        /**
+         * REN-1: the adaptive resolution decides `scale` after the next rendered frame, on the
+         * game's own path (GameLoop._measure → pipeline.sampleFrame; test mode runs without the
+         * controller, so a one-shot stand-in answers once and steps aside). The pipeline applies
+         * the scale with the following frame; getRenderStats() shows pendingScale, needsRedraw,
+         * canvasResizes and scaleChanges.
+         * @returns {number} the requested scale
+         */
+        requestAdaptiveScaleForTest(scale) {
+            const pipeline = ctx.rendering;
+            if (!pipeline?.sampleFrame) throw new Error("Renderer is not ready (call waitReady first)");
+            const value = Number(scale);
+            if (!Number.isFinite(value)) throw new Error(`requestAdaptiveScaleForTest needs a number, got ${scale}`);
+            const previous = pipeline.adaptive ?? null;
+            pipeline.adaptive = {
+                scale: value,
+                setTargetInterval() {},
+                reset() {},
+                sample() {
+                    pipeline.adaptive = previous;
+                    return true;
+                },
+            };
+            return value;
         },
         benchmark(options = {}) {
             const frameCount = Math.max(10, Math.min(300, options.frames || 60));

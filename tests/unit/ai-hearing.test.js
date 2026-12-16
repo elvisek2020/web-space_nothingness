@@ -400,3 +400,65 @@ describe("noise table and the real NoiseBus", () => {
         expect(heard.length).toBe(2);
     });
 });
+
+describe("hotfix v7.1: sound over props, clock restarts (AI-2)", () => {
+    it("with open air between them the listener hears the straight distance, not the way round", () => {
+        const graph = wallScene(); // node 3 is 3 m from the shot in a straight line, 25 m along the graph
+        const bus = new FakeNoiseBus();
+        const hearing = new Hearing(graph);
+        const { agents, hash } = placeAgents(graph, [{ node: 3 }]);
+        agents[0].pos = { x: agents[0].x, z: agents[0].z };
+        const { heard, onHear } = collect();
+        // a wall between: nothing (25 m > 14 m)
+        bus.time = 1;
+        bus.emit("gunshot", 0, 0, 14, 0.6, "player");
+        hearing.update(bus, null, hash, agents, onHear);
+        expect(heard).toEqual([]);
+        // the same scene with a shelf instead of the wall: the runtime says "open air"
+        const asked = [];
+        hearing.direct = (sx, sz, lx, lz) => {
+            asked.push([sx, sz, lx, lz]);
+            return true;
+        };
+        bus.time = 2;
+        bus.emit("gunshot", 0, 0, 14, 0.6, "player");
+        hearing.update(bus, null, hash, agents, onHear);
+        expect(asked).toEqual([[0, 0, 3, 0]]);
+        expect(heard.length).toBe(1);
+        expect(heard[0].intensity).toBeCloseTo(hearingIntensity(3, 14), 6);
+        // the hook is asked only when the straight line is shorter and within the reach
+        asked.length = 0;
+        hearing.direct = (...args) => {
+            asked.push(args);
+            return false;
+        };
+        bus.time = 3;
+        bus.emit("footstep", 0, 0, 2, 0.15, "player"); // 3 m away is beyond a 2 m × 1.6 reach? no: 3.2 m, asked and refused
+        hearing.update(bus, null, hash, agents, onHear);
+        expect(asked.length).toBe(1);
+        expect(heard.length).toBe(1);
+    });
+
+    it("a sample older than the propagated one (the game clock restarted) is a new sound, not a repeat", () => {
+        const graph = wallScene();
+        const bus = new FakeNoiseBus();
+        const hearing = new Hearing(graph);
+        const { agents, hash } = placeAgents(graph, [{ node: 4 }]);
+        const { heard, onHear } = collect();
+        bus.time = 300;
+        bus.emit("gunshot", 0, 0, 14, 0.6, "player");
+        hearing.update(bus, null, hash, agents, onHear);
+        expect(heard.length).toBe(1);
+        // the same shot again within the merge window: one sound
+        bus.time = 300.1;
+        bus.emit("gunshot", 0, 0, 14, 0.6, "player");
+        hearing.update(bus, null, hash, agents, onHear);
+        expect(heard.length).toBe(1);
+        // the clock starts again (a harness stepping the game with two clocks): heard, not swallowed
+        bus.time = 2;
+        bus.emit("gunshot", 0, 0, 14, 0.6, "player");
+        hearing.update(bus, null, hash, agents, onHear);
+        expect(heard.length).toBe(2);
+        expect(hearing.stats.merged).toBe(1);
+    });
+});

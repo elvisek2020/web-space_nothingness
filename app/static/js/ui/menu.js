@@ -20,10 +20,11 @@ import {
 } from "../game/session.js";
 import { EVENTS } from "../core/events.js";
 import { installDebugOverlay } from "./debug-overlay.js";
+import { askConfirm, CONFIRM_TEXT } from "./dialog.js";
 import { bindStartError } from "./start-error.js";
 import { wireHudEvents } from "./hud-bindings.js";
 import { setBoardMode, showScreen } from "./screens.js";
-import { applySettings, closeSettings, handleRebindKey, openSettings } from "./settings-screen.js";
+import { applySettings, cancelRebind, closeSettings, handleRebindKey, openSettings } from "./settings-screen.js";
 
 function showLoginError(message) {
     const error = document.getElementById("login-error");
@@ -78,12 +79,25 @@ export function wireMenu(ctx) {
     );
     applyBrightness(ctx);
 
-    document.getElementById("main-title").addEventListener("click", () => {
-        if (session.sessionActive && !window.confirm("Opustit rozehranou misi? Skóre se neuloží.")) return;
+    // UI-M1: both irreversible actions ask in the game's own modal dialog (ui/dialog.js);
+    // the game under it stays paused and a cancelled question changes nothing.
+    document.getElementById("main-title").addEventListener("click", async () => {
+        if (session.sessionActive) {
+            // A key capture pending on the settings screen would take the dialog's keys.
+            cancelRebind(ctx);
+            const leave = await askConfirm({
+                ...CONFIRM_TEXT.leave,
+                // The title is no focus target: after a cancel the screen's main button gets it.
+                opener: null,
+                fallbackFocus: () => document.querySelector(".screen:not(.hidden) [data-autofocus]"),
+            });
+            if (!leave) return;
+        }
         window.location.reload();
     });
-    document.getElementById("abandon-btn").addEventListener("click", () => {
-        if (window.confirm("Vzdát misi? Dosažené skóre se uloží do žebříčku.")) abandonRun(ctx);
+    document.getElementById("abandon-btn").addEventListener("click", async (event) => {
+        const opener = event.currentTarget;
+        if (await askConfirm({ ...CONFIRM_TEXT.abandon(ctx.player?.score ?? 0), opener })) abandonRun(ctx);
     });
     document.getElementById("gameover-save-retry").addEventListener("click", () => saveRunScore(ctx));
     document.getElementById("victory-save-retry").addEventListener("click", () => saveRunScore(ctx));

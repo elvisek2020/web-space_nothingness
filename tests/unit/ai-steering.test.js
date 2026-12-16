@@ -51,14 +51,19 @@ describe("invariants shared with enemies.js", () => {
     });
 
     it("size classes follow the width table", () => {
-        expect(SIZE_CLASS_WIDTH).toEqual([0.8, 1.55, 2.15, 3.2]);
+        expect(SIZE_CLASS_WIDTH).toEqual([0.8, 1.55, 2.15, 2.6, 3.2]);
         expect(sizeClassForRadius(0.15)).toBe(SIZE_CLASS.SMALL);
         expect(sizeClassForRadius(0.4)).toBe(SIZE_CLASS.SMALL);
         expect(sizeClassForRadius(0.55)).toBe(SIZE_CLASS.MEDIUM);
         expect(sizeClassForRadius(0.85)).toBe(SIZE_CLASS.MEDIUM);
         expect(sizeClassForRadius(1.15)).toBe(SIZE_CLASS.LARGE);
-        expect(sizeClassForRadius(1.55)).toBe(SIZE_CLASS.HUGE);
+        // hotfix AI-3: the alpha, the shield bearer and the mutant are "heavy" (3 m corridors
+        // carry them), only the queen is "huge"
+        expect(sizeClassForRadius(1.35)).toBe(SIZE_CLASS.HEAVY);
+        expect(sizeClassForRadius(1.55)).toBe(SIZE_CLASS.HEAVY);
+        expect(sizeClassForRadius(1.6)).toBe(SIZE_CLASS.HEAVY);
         expect(sizeClassForRadius(2.0)).toBe(SIZE_CLASS.HUGE);
+        expect(sizeClassForRadius(2.6)).toBe(SIZE_CLASS.HUGE);
     });
 });
 

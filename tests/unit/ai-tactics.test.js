@@ -341,7 +341,8 @@ describe("search points, patrol, wander, ambush", () => {
         const memory = createMemory(graph.roomCount);
         const out = new Int32Array(4);
         const lkp = roomNodes[4][4];
-        let count = tactics.searchPoints(lkp, { memory, now: 0, radius: 30, dirX: 1, dirZ: 0 }, out);
+        // local: 0 = the rooms around only (the nodes of the LKP room itself are tested below)
+        let count = tactics.searchPoints(lkp, { memory, now: 0, radius: 30, dirX: 1, dirZ: 0, local: 0 }, out);
         expect(count).toBe(4);
         const rooms = Array.from(out.slice(0, count)).map((node) => graph.room[node]);
         expect(new Set(rooms).size).toBe(count);
@@ -349,13 +350,40 @@ describe("search points, patrol, wander, ambush", () => {
         expect(rooms.indexOf(5)).toBeLessThan(rooms.indexOf(3) < 0 ? 99 : rooms.indexOf(3)); // east before west
         markVisited(memory, 4, 0);
         markVisited(memory, 5, 0);
-        count = tactics.searchPoints(lkp, { memory, now: 10, radius: 30 }, out);
+        count = tactics.searchPoints(lkp, { memory, now: 10, radius: 30, local: 0 }, out);
         const later = Array.from(out.slice(0, count)).map((node) => graph.room[node]);
         expect(later.slice(0, 3)).not.toContain(4);
         expect(later.slice(0, 3)).not.toContain(5);
         // Rooms visited more than 60 s ago count as unsearched again.
-        count = tactics.searchPoints(lkp, { memory, now: 100, radius: 30 }, out);
+        count = tactics.searchPoints(lkp, { memory, now: 100, radius: 30, local: 0 }, out);
         expect(graph.room[out[0]]).toBe(4);
+    });
+
+    it("search points start with nodes of the room where the player was lost (hotfix AI-2)", () => {
+        const { graph, roomNodes } = roomGrid(3, 3);
+        const tactics = new Tactics(graph);
+        const memory = createMemory(graph.roomCount);
+        const out = new Int32Array(TACTICS.searchMax);
+        const lkp = roomNodes[4][4];
+        markVisited(memory, 4, 0); // SEARCH marks the room it starts in: the local nodes still come first
+        const count = tactics.searchPoints(lkp, { memory, now: 1, radius: 30 }, out);
+        const nodes = Array.from(out.slice(0, count));
+        expect(count).toBeGreaterThanOrEqual(TACTICS.searchLocal + 1);
+        const local = nodes.slice(0, TACTICS.searchLocal);
+        local.forEach((node) => {
+            expect(graph.room[node]).toBe(4);
+            expect(node).not.toBe(lkp);
+            const away = Math.hypot(graph.x[node] - graph.x[lkp], graph.z[node] - graph.z[lkp]);
+            expect(away).toBeGreaterThanOrEqual(TACTICS.searchLocalMin);
+            expect(away).toBeLessThanOrEqual(TACTICS.searchLocalMax);
+        });
+        // spread apart, nearest first, and no node twice in the list
+        expect(Math.hypot(graph.x[local[0]] - graph.x[local[1]], graph.z[local[0]] - graph.z[local[1]])).toBeGreaterThanOrEqual(TACTICS.searchLocalSpread);
+        expect(new Set(nodes).size).toBe(nodes.length);
+        // the rest are other rooms, at most searchRooms of them
+        const others = nodes.slice(TACTICS.searchLocal).map((node) => graph.room[node]);
+        expect(others.length).toBeLessThanOrEqual(TACTICS.searchRooms);
+        expect(new Set(others).size).toBe(others.length);
     });
 
     it("patrol loop: 3–6 adjacent rooms within 45 m, no immediate return, deterministic", () => {

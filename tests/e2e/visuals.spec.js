@@ -826,3 +826,61 @@ for (const [profile, render] of [
         expect(errors).toEqual([]);
     });
 }
+
+// REN-2 (hotfix v7.1): the window panes mirrored the pool's point lights and the flashlight as
+// burnt highlights with a bloom halo. The glass now limits its reflections with a soft knee in
+// its own shader (render/materials-v7.js GLASS_LOOK, applyGlassPatch). The brightness itself is
+// measured on a GPU (see the hotfix notes); here: the patched glass is one program of the sector
+// prewarm on both profiles, the program budget holds, and looking at the windows with the
+// flashlight on and off compiles nothing.
+for (const quality of ["high", "low"]) {
+    test(`REN-2 window glass keeps one prewarmed program and its capped glint (${quality}) [D]`, async ({ page }) => {
+        test.setTimeout(180_000);
+        const errors = collectErrors(page);
+        await page.setViewportSize({ width: 640, height: 400 });
+        await page.addInitScript((value) => localStorage.setItem("orion_quality", value), quality);
+        await openTestGame(page, { render: "full" });
+        const result = await page.evaluate(async () => {
+            const game = window.__game;
+            await game.skipToLevel(3);
+            game.setGodmode(true);
+            await game.prewarm();
+            game.renderFrames(2);
+            game.resetPerf();
+            const before = game.getVisualStats({ programs: true });
+            const programs0 = game.getRenderStats().programs;
+            const rooms = game.getRooms().filter((room) => room.tags.includes("window"));
+            const views = [];
+            for (const room of rooms.slice(0, 5)) {
+                game.setPlayerPos(room.anchor.x, room.anchor.z);
+                game.tickGame(0.6);
+                for (const flashlight of [true, false]) {
+                    game.setFlashlight(flashlight);
+                    for (let dir = 0; dir < 8; dir += 1) {
+                        game.setViewForTest((dir / 8) * Math.PI * 2, 0.05);
+                        game.renderFrames(1);
+                    }
+                    views.push({ room: room.id, flashlight, programs: game.getRenderStats().programs });
+                }
+            }
+            const perf = game.getPerf();
+            return {
+                quality: game.getRenderStats().quality,
+                windows: rooms.length,
+                programs0,
+                glass: before.programList.filter((program) => program.custom === "orion-glass-v1"),
+                views,
+                compileEvents: perf.compileEvents,
+                recentCompiles: perf.recentCompiles,
+            };
+        });
+        expect(result.quality).toBe(quality);
+        expect(result.windows, "rooms with windows in sector 3").toBeGreaterThan(0);
+        expect(result.glass, "glass programs after the prewarm").toHaveLength(1);
+        expect(result.glass[0].usedTimes).toBeGreaterThan(0);
+        expect(result.programs0).toBeLessThanOrEqual(RENDER_BUDGET.programs[quality]);
+        result.views.forEach((view) => expect(view.programs, `${view.room} flashlight ${view.flashlight}`).toBe(result.programs0));
+        expect(result.compileEvents, JSON.stringify(result.recentCompiles)).toBe(0);
+        expect(errors).toEqual([]);
+    });
+}

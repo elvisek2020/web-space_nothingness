@@ -42,7 +42,7 @@ describe("NavGraph A*", () => {
             for (let query = 0; query < 8; query += 1) {
                 const start = Math.floor(rng() * graph.N);
                 const goal = Math.floor(rng() * graph.N);
-                const opts = { sizeClass: Math.floor(rng() * 4), canVent: rng() < 0.5 };
+                const opts = { sizeClass: Math.floor(rng() * SIZE_CLASS_WIDTH.length), canVent: rng() < 0.5 };
                 const reference = referenceDijkstra(graph, [[start, 0]], (k) =>
                     graph.walkCost(k, opts.sizeClass, opts.canVent, null),
                 );
@@ -83,7 +83,7 @@ describe("NavGraph A*", () => {
                 { a: 1, b: 2, width: 4 },
             ],
         });
-        expect(SIZE_CLASS_WIDTH).toEqual([0.8, 1.55, 2.15, 3.2]);
+        expect(SIZE_CLASS_WIDTH).toEqual([0.8, 1.55, 2.15, 2.6, 3.2]);
         expect(Array.from(graph.findPath(0, 2, { sizeClass: SIZE_CLASS.MEDIUM }))).toEqual([0, 2]);
         expect(Array.from(graph.findPath(0, 2, { sizeClass: SIZE_CLASS.LARGE }))).toEqual([0, 1, 2]);
         const tooNarrow = buildNavGraph({
@@ -91,6 +91,13 @@ describe("NavGraph A*", () => {
             edges: [{ a: 0, b: 1, width: 2 }],
         });
         expect(tooNarrow.findPath(0, 1, { sizeClass: SIZE_CLASS.HUGE })).toBeNull();
+        // hotfix AI-3: a 3 m corridor carries the heavy bosses (2.6 m), not the queen (3.2 m)
+        const sideCorridor = buildNavGraph({
+            nodes: [{ x: 0, z: 0 }, { x: 10, z: 0 }],
+            edges: [{ a: 0, b: 1, width: 3 }],
+        });
+        expect(Array.from(sideCorridor.findPath(0, 1, { sizeClass: SIZE_CLASS.HEAVY }))).toEqual([0, 1]);
+        expect(sideCorridor.findPath(0, 1, { sizeClass: SIZE_CLASS.HUGE })).toBeNull();
     });
 
     it("uses vent edges only with ventMask (canVent)", () => {

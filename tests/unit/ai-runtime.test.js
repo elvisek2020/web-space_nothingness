@@ -54,11 +54,16 @@ describe("EnemyManagerV7", () => {
         const stats = runtime.manager.getAiStats();
         expect(problems).toEqual([]);
         expect(stats.total).toBeGreaterThan(0);
-        // Ambushers and vent dwellers wait in place by design (like the ceiling stalkers): with
-        // the floor islands of world generator v5 the S3 test station spawns 2 + 2 of them.
-        const waiting = stats.ceiling + (stats.byState.ambush ?? 0) + (stats.byState.vent ?? 0);
-        expect(stats.movedSinceSpawn).toBeGreaterThanOrEqual(0.6 * (stats.total - waiting));
-        expect(stats.movedSinceSpawn).toBeGreaterThanOrEqual(0.5 * stats.total);
+        // Hotfix v7.1 (AI-2): the strict threshold of doc 05 is back (0.6 of everything but the
+        // ceiling stalkers; the floor islands of world generator v5 had it relaxed to "0.6 of
+        // the ground roamers and 0.5 of all"). 16 enemies on the S3 test station: 2 sessile
+        // shriekers, 2 hunters in ambush and 2 eels in the ducts never move by design, so all
+        // 10 roamers have to (idle creatures shuffle more often, nobody is pinned by a prop).
+        expect(stats.movedSinceSpawn).toBeGreaterThanOrEqual(0.6 * (stats.total - stats.ceiling));
+        const roamers = runtime.living().filter((enemy) => !enemy.static && !enemy.legacyStalker && !enemy.inVent && !enemy.ventLurk && enemy.brain.calmMode !== "ambush");
+        expect(roamers.length).toBeGreaterThanOrEqual(8);
+        const still = roamers.filter((enemy) => enemy.maxDisplacement <= 2).map((enemy) => `#${enemy.id} ${enemy.type} ${enemy.brain.calmMode}`);
+        expect(still).toEqual([]);
         expect(stats.byState.chase).toBe(0);
         expect(stats.byState.attack).toBe(0);
         expect(runtime.player.damaged).toBe(0);

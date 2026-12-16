@@ -147,6 +147,26 @@ export function createEnemyAgent({ id, type, definition, elite, group, rng, room
         routeLen: 0,
         flowNode: -1,
         flowAge: 0,
+        // chase around props on the walk grid (hotfix AI-2) and the nearest reachable node of a
+        // body that cannot get to the player (AI-3)
+        flowGrid: false,
+        flowPartial: false,
+        flowGoalX: 0,
+        flowGoalZ: 0,
+        gridRetryAt: 0,
+        approachNode: -1,
+        approachFor: -1,
+        approachAt: 0,
+        // plan of a chaser without a graph path to the player (enemy-manager OFF: 0 = none), and
+        // whether it already stands as close as it gets for the player's node
+        offMode: 0,
+        offHeld: false,
+        // MOVE.DIRECT: the next look along the straight line (enemy-manager DIRECT_CHECK), and
+        // whether the running detour follows a walk-grid route in the follower
+        directCheckAt: 0,
+        detourGrid: false,
+        // a boss that started its fight never gives the player up (AI-3)
+        relentless: false,
         locoAccum: 0,
         animClock: 0,
         headYaw: 0,

@@ -12,17 +12,20 @@ export { AI_BUDGETS, AI_TIERS, DEFAULT_SENSES, MOVE_RADIUS_RATIO, STUCK_PROBE_RA
 
 // ---------------------------------------------------------------- navigation
 
-export const SIZE_CLASS = Object.freeze({ SMALL: 0, MEDIUM: 1, LARGE: 2, HUGE: 3 });
-export const SIZE_CLASS_NAMES = Object.freeze(["small", "medium", "large", "huge"]);
+// HEAVY (hotfix AI-3) splits the old "huge" class: the alpha (r 1.35), the shield bearer (1.5)
+// and the mutant (1.55) fit a 3 m corridor and a 3 m door (they need 2.6 m), only the queen
+// (r 2.0) needs 3.2 m. With one class for all four, a boss stopped at every side corridor.
+export const SIZE_CLASS = Object.freeze({ SMALL: 0, MEDIUM: 1, LARGE: 2, HEAVY: 3, HUGE: 4 });
+export const SIZE_CLASS_NAMES = Object.freeze(["small", "medium", "large", "heavy", "huge"]);
 /** Largest body radius (m) of each size class. */
-export const SIZE_CLASS_MAX_RADIUS = Object.freeze([0.4, 0.9, 1.3, 2.0]);
+export const SIZE_CLASS_MAX_RADIUS = Object.freeze([0.4, 0.9, 1.3, 1.6, 2.0]);
 
 /** Edge width an agent of radius r needs: 2·r·MOVE_RADIUS_RATIO + 0.2 m. */
 export function requiredEdgeWidth(radius) {
     return 2 * radius * MOVE_RADIUS_RATIO + 0.2;
 }
 
-/** Required edge width per size class: 0.8 / 1.55 / 2.15 / 3.2 m. */
+/** Required edge width per size class: 0.8 / 1.55 / 2.15 / 2.6 / 3.2 m. */
 export const SIZE_CLASS_WIDTH = Object.freeze(
     SIZE_CLASS_MAX_RADIUS.map((radius) => Math.round(requiredEdgeWidth(radius) * 1000) / 1000),
 );

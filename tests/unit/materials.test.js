@@ -18,9 +18,12 @@ import {
     patchBakedShader,
 } from "../../app/static/js/visuals/bake/baked-material.js";
 import {
+    applyGlassPatch,
     createMaterialsV7,
     CREATURE_LOOK,
     desaturated,
+    GLASS_LOOK,
+    GLASS_PROGRAM_KEY,
     SURFACE_SPECS,
     surfaceBand,
     surfaceKey,
@@ -82,6 +85,73 @@ describe("v7 surface materials", () => {
         expect(glass.depthWrite).toBe(false);
         expect(glass.customProgramCacheKey()).not.toBe(BAKED_PROGRAM_KEY);
         expect(BAKED_PROGRAM_KEY).toBe("orion-baked-v1");
+    });
+
+    // REN-2 (hotfix v7.1): the panes mirrored the point lights of the pool and the flashlight
+    // as burnt white highlights with a bloom halo ("zbytečně světlé odrazy v oknech").
+    describe("glass: a dark, clear pane with a faint glint (REN-2)", () => {
+        it("stays a dark, clear, smooth pane without a transmission pass", () => {
+            const glass = createMaterials().surfaceMaterial("glass");
+            expect(glass.opacity).toBe(GLASS_LOOK.opacity);
+            expect(glass.opacity).toBeGreaterThanOrEqual(0.12); // the pane does not vanish
+            expect(glass.opacity).toBeLessThanOrEqual(0.3); //    stars and the planet stay visible
+            expect(glass.color.getHex()).toBe(GLASS_LOOK.color);
+            const { r, g, b } = glass.color;
+            expect(0.2126 * r + 0.7152 * g + 0.0722 * b).toBeLessThan(0.02); // dark: no milky veil
+            expect(glass.metalness).toBe(0);
+            expect(glass.transmission).toBe(0);
+            // Smooth: the glint keeps the size of a lamp's mirror image (a wide lobe under the
+            // knee would become a large milky disc).
+            expect(glass.roughness).toBe(GLASS_LOOK.roughness);
+            expect(glass.roughness).toBeLessThanOrEqual(0.1);
+        });
+
+        it("limits what the pane reflects with a soft knee far below the bloom threshold, in its own program", () => {
+            const glass = createMaterials().surfaceMaterial("glass");
+            expect(glass.userData.glassPatch).toBe(true);
+            expect(glass.customProgramCacheKey()).toBe(GLASS_PROGRAM_KEY);
+            expect(glass.customProgramCacheKey()).not.toBe(BAKED_PROGRAM_KEY);
+            expect(glass.userData.glassMaxReflection.value).toBe(GLASS_LOOK.maxReflection);
+            // The picture gains at most opacity × ceiling (scene-linear): a faint glint, two orders
+            // of magnitude below the bloom threshold (6 / exposure ≥ 2.5), yet not nothing.
+            const gain = GLASS_LOOK.opacity * GLASS_LOOK.maxReflection;
+            expect(gain).toBeLessThan(0.06);
+            expect(gain).toBeGreaterThan(0.01);
+            const shader = {
+                uniforms: {},
+                fragmentShader: THREE.ShaderLib.physical.fragmentShader,
+                vertexShader: THREE.ShaderLib.physical.vertexShader,
+            };
+            glass.onBeforeCompile(shader);
+            expect(shader.uniforms.uGlassMaxReflection).toBe(glass.userData.glassMaxReflection);
+            expect(shader.fragmentShader).toContain("uniform float uGlassMaxReflection;");
+            // The knee follows the sum of the direct and the environment specular and comes
+            // before the pane's light is put together: s' = s · m / (luma(s) + m) < m.
+            const knee = shader.fragmentShader.indexOf("totalSpecular *= uGlassMaxReflection / ( orionGlassLuma + uGlassMaxReflection );");
+            expect(knee).toBeGreaterThan(shader.fragmentShader.indexOf("vec3 totalSpecular ="));
+            expect(knee).toBeLessThan(shader.fragmentShader.indexOf("vec3 outgoingLight ="));
+            expect(shader.vertexShader).toBe(THREE.ShaderLib.physical.vertexShader);
+            const out = (luma) => (luma * GLASS_LOOK.maxReflection) / (luma + GLASS_LOOK.maxReflection);
+            expect(out(0.01)).toBeCloseTo(0.01, 2); // faint reflections pass almost unchanged
+            expect(out(500)).toBeLessThan(GLASS_LOOK.maxReflection); // a mirrored point light
+            expect(out(1e6)).toBeLessThan(GLASS_LOOK.maxReflection);
+        });
+
+        it("the patch survives a shader without the expected line (three.js update) with a warning", () => {
+            const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+            const material = applyGlassPatch(new THREE.MeshPhysicalMaterial());
+            const shader = { uniforms: {}, fragmentShader: "void main() {}" };
+            expect(() => material.onBeforeCompile(shader)).not.toThrow();
+            expect(shader.fragmentShader).toBe("void main() {}");
+            expect(warn).toHaveBeenCalledTimes(1);
+            warn.mockRestore();
+        });
+
+        it("is one shared material for every pane (windows and props): one program", () => {
+            const materials = createMaterials();
+            expect(materials.surfaceMaterial("glass")).toBe(materials.surfaceMaterial("glass", { roomKind: undefined }));
+            expect(materials.surfaceMaterial("glass").userData.sharedVisual).toBe(true);
+        });
     });
 
     it("tiles textures in metres and shares the GPU source between materials of one set", () => {

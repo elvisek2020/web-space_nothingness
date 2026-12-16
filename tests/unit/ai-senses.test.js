@@ -17,11 +17,13 @@ import {
     markVisited,
     onDamaged,
     rememberSighting,
+    sensePresence,
     setAwarenessFloor,
     updateAwareness,
     visibilityOf,
     wasVisited,
 } from "../../app/static/js/ai/senses.js";
+import { buildNavGraph } from "../../app/static/js/ai/nav-graph.js";
 import { mulberry32 } from "./ai-helpers.js";
 
 const DIRECTIONS_DEG = [0, 45, 90, 135, 180, -135, -90, -45];
@@ -317,5 +319,103 @@ describe("hearing reaction and memory", () => {
 
     it("needs a deterministic rng for the heard-position error", () => {
         expect(() => hearEvent(createPerception(), createMemory(0), 0.5, { kind: "gunshot", x: 0, z: 0, radius: 14, loudness: 0.6 }, 0, {})).toThrow(TypeError);
+    });
+});
+
+describe("proximity sense (hotfix v7.1, AI-2)", () => {
+    const P = PERCEPTION_DEFAULTS;
+
+    it("awareness rises by presenceGain × strength per second, capped at the hearing cap, never combat", () => {
+        const perception = createPerception();
+        const memory = createMemory(1);
+        const strength = 1 - 3 / P.presenceRange; // 3 m away
+        let t = 0;
+        let suspiciousAt = null;
+        let alertAt = null;
+        for (let i = 0; i < 60 * 30; i += 1) {
+            t += 1 / 60;
+            expect(sensePresence(perception, memory, strength, 1 / 60, t, 4, 5, 7)).toBe(true);
+            if (suspiciousAt === null && perception.awareness >= P.suspicious) suspiciousAt = t;
+            if (alertAt === null && perception.awareness >= P.alert) alertAt = t;
+        }
+        expect(suspiciousAt).toBeCloseTo(P.suspicious / (P.presenceGain * strength), 1);
+        expect(alertAt).toBeCloseTo(P.alert / (P.presenceGain * strength), 1);
+        expect(alertAt).toBeLessThan(4); // 3 m behind a shelf: an investigation within a few seconds
+        expect(perception.awareness).toBe(HEARING.awarenessCap);
+        expect(perception.lastSeenAt).toBe(-Infinity);
+        expect(perception.lastStimulusAt).toBeCloseTo(t, 6);
+        // the player's very position is the stimulus
+        expect(memory.heard).toMatchObject({ valid: true, x: 4, z: 5, kind: "presence", node: 7 });
+        expect(memory.lkp.valid).toBe(false);
+    });
+
+    it("out of range, switched off and in the spawn grace it does nothing (or stays under the grace cap)", () => {
+        const perception = createPerception();
+        const memory = createMemory(1);
+        expect(sensePresence(perception, memory, 0, 1, 1, 0, 0, -1)).toBe(false);
+        expect(sensePresence(perception, memory, 0.8, 1, 1, 0, 0, -1, { enabled: false })).toBe(false);
+        expect(perception.awareness).toBe(0);
+        expect(memory.heard.valid).toBe(false);
+        for (let i = 0; i < 600; i += 1) sensePresence(perception, memory, 1, 1 / 60, i / 60, 0, 0, -1, { grace: true });
+        expect(perception.awareness).toBeLessThanOrEqual(P.graceCap);
+        expect(memory.heard.valid).toBe(false);
+        // a dormant sleeper (hearing × 0.6) is slower
+        const sleeper = createPerception();
+        const awake = createPerception();
+        for (let i = 0; i < 60; i += 1) {
+            sensePresence(sleeper, createMemory(1), 0.5, 1 / 60, i / 60, 0, 0, -1, { scale: 0.6 });
+            sensePresence(awake, createMemory(1), 0.5, 1 / 60, i / 60, 0, 0, -1);
+        }
+        expect(sleeper.awareness).toBeCloseTo(awake.awareness * 0.6, 5);
+    });
+
+    it("the stimulus is refreshed every presenceRefresh s; a chaser on the player's heels keeps its LKP on it", () => {
+        const perception = createPerception();
+        const memory = createMemory(1);
+        perception.awareness = 0.9;
+        sensePresence(perception, memory, 0.5, 0.05, 10, 1, 1, 3);
+        expect(memory.heard.t).toBe(10);
+        sensePresence(perception, memory, 0.5, 0.05, 10.2, 2, 2, 4);
+        expect(memory.heard.x).toBe(1); // too soon
+        sensePresence(perception, memory, 0.5, 0.05, 10 + P.presenceRefresh, 2, 2, 4);
+        expect(memory.heard).toMatchObject({ x: 2, z: 2, node: 4 });
+        expect(memory.lkp.valid).toBe(false); // it never saw the player: no last known position to move
+        // lost sight a second ago: the last known position follows the player
+        rememberSighting(memory, 9, 9, 3, 0, 5, 20);
+        perception.lastSeenAt = 20;
+        perception.awareness = 1;
+        sensePresence(perception, memory, 0.5, 0.05, 21, 6, 7, 8);
+        expect(memory.lkp).toMatchObject({ valid: true, x: 6, z: 7, node: 8, t: 21 });
+        expect(memory.lkpVel).toEqual({ x: 0, z: 0 });
+        expect(perception.awareness).toBe(1); // already above the cap: untouched
+        // long after the sighting the LKP stays where it was
+        sensePresence(perception, memory, 0.5, 0.05, 21 + P.loseSightSeconds + 1, 0, 0, 1);
+        expect(memory.lkp).toMatchObject({ x: 6, z: 7 });
+        expect(memory.heard).toMatchObject({ x: 0, z: 0 });
+    });
+
+    it("a heard point on open floor is kept as it is (v7 walk grid); off the floor it snaps to a node", () => {
+        const { graph } = (() => {
+            const g = buildNavGraph({ nodes: [{ x: 1, z: 1 }, { x: 9, z: 1 }], edges: [{ a: 0, b: 1, width: 2 }] });
+            return { graph: g };
+        })();
+        const record = { kind: "gunshot", x: 4.2, z: 1.3, radius: 14, loudness: 0.6, isSignal: false, hasExact: false };
+        const snapped = createMemory(1);
+        hearEvent(createPerception(), snapped, 1, record, 1, { rng: mulberry32(1), graph });
+        expect(snapped.heard).toMatchObject({ x: 1, z: 1, node: 0 }); // no walk grid: the nearest node
+        const cols = 20;
+        const rows = 4;
+        const cells = new Uint8Array(cols * rows).fill(1);
+        const navNode = new Int16Array(cols * rows).fill(0);
+        graph.setLocator({ cellSize: 0.5, originX: 0, originZ: 0, cols, rows, cells, navNode });
+        const exact = createMemory(1);
+        hearEvent(createPerception(), exact, 1, record, 1, { rng: mulberry32(1), graph });
+        expect(exact.heard.x).toBeCloseTo(4.2, 6);
+        expect(exact.heard.z).toBeCloseTo(1.3, 6);
+        expect(exact.heard.node).toBe(0);
+        cells[Math.floor(1.3 / 0.5) * cols + Math.floor(4.2 / 0.5)] = 2; // a prop on that cell
+        const blocked = createMemory(1);
+        hearEvent(createPerception(), blocked, 1, record, 1, { rng: mulberry32(1), graph });
+        expect(blocked.heard).toMatchObject({ x: 1, z: 1, node: 0 });
     });
 });

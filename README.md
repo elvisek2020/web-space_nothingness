@@ -401,8 +401,8 @@ cp docker-compose.yml docker-compose.yml.bak-$STAMP
 cp .env .env.bak-$STAMP
 docker tag ghcr.io/elvisek2020/web-space_nothingness:latest \
   ghcr.io/elvisek2020/web-space_nothingness:rollback-$STAMP
-# Konzistentní záloha SQLite i s WAL:
-sqlite3 data/scores.db ".backup 'data/scores.db.bak-$STAMP'"
+# Konzistentní záloha SQLite i s WAL (server nemá CLI sqlite3, záloha jde přes Python):
+python3 -c "import sqlite3, sys; s = sqlite3.connect('data/scores.db'); d = sqlite3.connect(sys.argv[1]); s.backup(d); d.close(); s.close()" "data/scores.db.bak-$STAMP"
 docker compose pull
 docker compose up -d
 docker compose ps

@@ -387,7 +387,11 @@ export const FLASHLIGHT = deepFreeze({
     // as consoles; hasLineOfSight + bisection when the collision has no raycast), smoothed at
     // rate 1/s. Round 2: min 0.2 (was 0.06, which dimmed the whole cone, spill included, to
     // nothing as soon as a prop stood in the beam); the cookie profile limits the burnt area.
-    near: { range: 3.5, min: 0.2, probeFrames: 3, rate: 8, steps: [0.6, 1.0, 1.5, 2.1, 3.0, 3.5], bisect: 4 },
+    // REN-1 (hotfix v7.1): the beam recovers at rateUp 1/s (it dims at `rate`): when the surface
+    // in front goes away (a door opened, the player turned from a wall) the far side is not left
+    // underlit for a quarter of a second. doorLeaves: a door dims the beam exactly while its leaf
+    // stands in it (render/flashlight.js#leafDistance), not by the collision state.
+    near: { range: 3.5, min: 0.2, probeFrames: 3, rate: 8, rateUp: 24, doorLeaves: true, steps: [0.6, 1.0, 1.5, 2.1, 3.0, 3.5], bisect: 4 },
     // The exposure intentionally ignores the flashlight (04 §5.8): its displayed brightness
     // would then grow with the auto exposure (0.8–1.8). Intensity × (1 / exposure)^exposurePower:
     // in a dark room (exposure ≈ 2) the displayed spot grows by ≈ 1.2 only.

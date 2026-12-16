@@ -97,6 +97,21 @@ export function closeSettings(ctx) {
     showScreen(session.settingsReturnScreen);
 }
 
+/**
+ * Drops a pending key capture (UI-M1: the confirmation dialog opens over the settings
+ * screen; its Esc must cancel the question, not be eaten as the "new key").
+ * @returns {boolean} true when a capture was pending
+ */
+export function cancelRebind(ctx) {
+    const { session } = ctx;
+    if (!session.captureAction) return false;
+    session.captureAction = null;
+    const hint = document.getElementById("rebind-hint");
+    if (hint) hint.textContent = "Změna zrušena.";
+    applySettings(ctx);
+    return true;
+}
+
 /** Capture-phase keydown while a binding waits for a key; true when the key was consumed. */
 export function handleRebindKey(ctx, event) {
     const { session, settings } = ctx;

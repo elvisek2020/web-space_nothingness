@@ -4,7 +4,7 @@
 // (order 1250). Its update runs every step (tickGame too): the player's room (the
 // worldTracking hook, or the walk grid for worlds without it), the exploration model
 // (ui/minimap-model.js) and the 5 Hz reveal through open doors. Drawing happens only on
-// real frames, at most 15× per second and right after a room change:
+// real frames, at most 15× per second and right after a room change or a reveal:
 //
 // - #minimap (corner, north up, centred on the player): two offscreen layers at the
 //   corner's own pixel scale (known outlines after the terminal, revealed rooms painted
@@ -13,6 +13,11 @@
 //   a base canvas with the rooms and labels, rebuilt only when the exploration changes,
 //   plus the route to the objective (A*, 2× per s), enemies in radar range and markers;
 //   #map-legend lists the symbols, the explored share and the current objective.
+// - MAP-1: an enemy is a contact of the sensor only in a revealed room or corridor (entered
+//   or seen through an open door) and never in a duct; a room known only from the terminal's
+//   plan (outline and "?") shows none. Both views use the same mask
+//   (minimap-model.js#createSensorMask, system.sensorMask for hud.js). The "last aliens" of
+//   the clear step below are the deliberate exception.
 // - the motion sensor (#radar, hud.js#updateRadar) is a layer of the corner view (GAME-4):
 //   this system hands it the corner's CSS scale and size (hud.setSensorView) and hides it
 //   while the station map is open (#hud.map-open hides the left column and the messages).
@@ -31,6 +36,7 @@ import {
     clampToEdge,
     cornerScaleFor,
     createNodeLocator,
+    createSensorMask,
     ExplorationModel,
     MINIMAP_RULES,
     revealCandidates,
@@ -78,7 +84,7 @@ export const MAP_LEGEND = Object.freeze([
     ["arena", "Aréna"],
     ["survivor", "Přeživší"],
     ["pickup", "Předměty"],
-    ["enemy", "Vetřelci v dosahu radaru"],
+    ["enemy", "Vetřelci v dosahu senzoru (jen prozkoumané prostory)"],
     ["last", "Poslední vetřelci"],
     ["locked", "Zamčené dveře"],
     ["oxygen", "Bez kyslíku"],
@@ -156,6 +162,9 @@ export function createMinimapSystem(ctx, world, options = {}) {
         raster.totalArea,
     );
     if (Object.isExtensible(world)) world.exploration = model;
+    // MAP-1: what the motion sensor may show (corner layer in hud.js and the station map):
+    // revealed rooms only, the terminal's plan (known outlines) adds nothing.
+    const sensorMask = createSensorMask(raster, model);
 
     const roomIndexById = new Map(rooms.map((room, index) => [room.id, index]));
     const fills = rooms.map((room) => rgba(roomFillColor(room), ROOM_FILL_ALPHA));
@@ -188,6 +197,8 @@ export function createMinimapSystem(ctx, world, options = {}) {
     const pickups = createBuffer(2, 64);
     const survivors = createBuffer(2, 16);
     const enemies = createBuffer(3, 64);
+    /** MAP-1: enemies in radar range the mask hid at the last collectMarkers (test API). */
+    let maskedEnemies = 0;
     // GAME-3: the last ≤ 3 enemies of the clear step, shown on both maps beyond radar range.
     const lastAliens = createBuffer(2, 8);
     const route = createBuffer(2, 64);
@@ -464,7 +475,9 @@ export function createMinimapSystem(ctx, world, options = {}) {
         survivors.count = 0;
         enemies.count = 0;
         lastAliens.count = 0;
-        // GAME-3 (R2, R3): contacts are reused by the AI and read at once.
+        maskedEnemies = 0;
+        // GAME-3 (R2, R3): contacts are reused by the AI and read at once. Deliberately not
+        // masked (MAP-1): the last ≤ 3 enemies are a hint against a stuck clear step.
         if (objectiveTracker()?.showLastAliens && typeof level?.enemies?.getMinimapContacts === "function") {
             const contacts = level.enemies.getMinimapContacts();
             for (let i = 0; i < contacts.length; i += 1) {
@@ -501,6 +514,11 @@ export function createMinimapSystem(ctx, world, options = {}) {
             for (let i = 0; i < list.length; i += 1) {
                 const position = list[i]?.position;
                 if (!position || !inRange(position.x, position.z)) continue;
+                // MAP-1: no contact in a duct or in a room that is not revealed yet.
+                if (list[i].inVent || !sensorMask.shows(position)) {
+                    maskedEnemies += 1;
+                    continue;
+                }
                 const flags = (list[i].boss ? MARKER_FLAG.BOSS : 0) | (list[i].ceiling ? MARKER_FLAG.CEILING : 0);
                 bufferPush(enemies, position.x, position.z, flags);
             }
@@ -852,9 +870,12 @@ export function createMinimapSystem(ctx, world, options = {}) {
         return index >= 0 && index < rooms.length ? index : view.room;
     }
 
+    /** @returns {boolean} true when a room was revealed by this look around */
     function revealAround() {
         revealCandidates(view.room, view, rooms, doors, isDoorOpen, los, rules.revealDistance, candidates, rules.revealDepth);
-        for (let i = 0; i < candidates.length; i += 1) model.reveal(candidates[i]);
+        let revealed = false;
+        for (let i = 0; i < candidates.length; i += 1) revealed = model.reveal(candidates[i]) || revealed;
+        return revealed;
     }
 
     /**
@@ -878,13 +899,16 @@ export function createMinimapSystem(ctx, world, options = {}) {
         revealTimer += dt;
         if (changed || revealTimer >= rules.revealInterval) {
             revealTimer = 0;
-            revealAround();
+            // MAP-1: a room revealed through a door is painted in this very frame. The sensor
+            // (hud.js, order 1200) shows its contacts from the next frame on, so a dot never
+            // lies on a part of the corner map that the 15 Hz draw has not painted yet.
+            if (revealAround()) forceDraw = true;
         }
         return changed;
     }
 
     /**
-     * Drawing of one real frame (≤ 15 Hz, immediately after a room change or a toggle).
+     * Drawing of one real frame (≤ 15 Hz, immediately after a room change, a reveal or a toggle).
      * @param {string} [mode] "corner" | "full" (default: the current mode)
      */
     function draw(mode = expanded ? "full" : "corner", level = ctx.level) {
@@ -989,6 +1013,8 @@ export function createMinimapSystem(ctx, world, options = {}) {
         order: MINIMAP_SYSTEM_ORDER,
         model,
         raster,
+        /** MAP-1: the contact mask of the motion sensor (hud.js#updateRadar reads it every frame). */
+        sensorMask,
         update(dt, t, frame) {
             if (disposed) return;
             const player = frame?.player ?? ctx.player;
@@ -1009,7 +1035,8 @@ export function createMinimapSystem(ctx, world, options = {}) {
         },
         /** getMinimapState of 05 §3.8 (allocates; test API). */
         state() {
-            collectMarkers(ctx?.level ?? null, false);
+            // With enemies (MAP-1): the contacts the station map draws and those the mask hides.
+            collectMarkers(ctx?.level ?? null, true);
             const target = objectiveTarget();
             return {
                 enabled: !disposed,
@@ -1023,6 +1050,9 @@ export function createMinimapSystem(ctx, world, options = {}) {
                     pickups: pickups.count,
                     survivors: survivors.count,
                     lastAliens: lastAliens.count,
+                    // MAP-1: enemies in radar range drawn by the sensor / hidden by its mask.
+                    enemies: enemies.count,
+                    enemiesHidden: maskedEnemies,
                 },
                 // GAME-4: CSS px per metre of the corner view (= the motion sensor's scale).
                 cornerScale: cornerView.dpr > 0 && cornerView.scale > 0 ? round4(cornerView.scale / cornerView.dpr) : null,
@@ -1030,6 +1060,7 @@ export function createMinimapSystem(ctx, world, options = {}) {
                 lastDrawMs: round4(lastDrawMs),
                 // Additive (B5): exploration counters, draw split, route.
                 revealedRooms: model.revealedCount,
+                revealedRoomIds: model.revealedIds(rooms),
                 knownRooms: model.knownCount,
                 visitedRooms: model.visitedCount,
                 totalRooms: rooms.length,

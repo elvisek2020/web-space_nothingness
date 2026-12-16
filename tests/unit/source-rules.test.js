@@ -2,7 +2,8 @@
 // no Math.random or Object3D.lookAt in the AI and the world generator, a three-free
 // generator, (F2) no way back to the deleted legacy paths (no engine flags, no import of a
 // deleted legacy module) and the CSP security baseline (no eval, no inline styles or HTML
-// strings from JS, module workers from 'self' only).
+// strings from JS, module workers from 'self' only). UI-M1 (hotfix v7.1): no native
+// confirm / alert / prompt: the game asks in its own modal dialog (ui/dialog.js).
 //
 // TEST-2: comments are removed by a small lexer that knows strings, template literals
 // (with nested ${ }) and regular expression literals. The old two-regex version removed
@@ -207,6 +208,9 @@ const RULES = Object.freeze({
     documentWrite: (name, src) => /\bdocument\.write(ln)?\s*\(/.test(src),
     styleElement: (name, src) => /createElement\(\s*["'`]style["'`]/.test(src),
     cssText: (name, src) => /\.cssText\s*\+?=(?!=)/.test(src),
+    // UI-M1: the browser's own dialogs (a bare call or through window / globalThis / self);
+    // methods of other objects (dialog.confirm(…)) and names such as askConfirm( do not match.
+    nativeDialog: (name, src) => /(?:^|[^.\w$])(?:(?:window|globalThis|self)\s*\.\s*)?(?:confirm|alert|prompt)\s*\(/.test(src),
     worker: (name, src) => {
         const created = src.match(/new\s+(?:globalThis\.)?Worker\s*\(/g) ?? [];
         const modules = src.match(
@@ -359,5 +363,25 @@ describe("CSP (security baseline, TEST-3)", () => {
         expect(check("worker", "new Worker(new URL('./w.js', import.meta.url));")).toBe(true);
         expect(check("worker", "new globalThis.Worker(new URL(`./w.js${q}`, import.meta.url), { type: \"module\" });")).toBe(false);
         expect(check("eval", "// eval(x) in a comment")).toBe(false);
+    });
+});
+
+describe("UI-M1: the game asks in its own modal dialog", () => {
+    it("calls no native confirm, alert or prompt anywhere in app/static/js", () => {
+        expect(offenders("nativeDialog")).toEqual([]);
+    });
+
+    it("the rule catches the native dialogs and nothing else", () => {
+        const check = (src) => RULES.nativeDialog("x.js", stripComments(src));
+        expect(check("if (window.confirm(\"Vzdát misi?\")) abandonRun(ctx);")).toBe(true);
+        expect(check("if (!confirm('x')) return;")).toBe(true);
+        expect(check("globalThis.alert(message);")).toBe(true);
+        expect(check("const name = self . prompt ('Jméno');")).toBe(true);
+        expect(check("alert(1)")).toBe(true);
+        expect(check("await askConfirm({ title });")).toBe(false);
+        expect(check("dialog.confirm(options); hud.alert(text);")).toBe(false);
+        expect(check("element.setAttribute(\"role\", \"alert\");")).toBe(false);
+        expect(check("// window.confirm(\"…\") was here")).toBe(false);
+        expect(check("const confirmLabel = \"Vzdát misi\"; dismissConfirm();")).toBe(false);
     });
 });

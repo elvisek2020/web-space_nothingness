@@ -224,3 +224,279 @@ test("unknown page shows a Czech error page", async ({ page }) => {
     await expect(page.locator("body")).toContainText("Tahle část stanice neexistuje");
     await expect(page.locator("a[href='/']")).toBeVisible();
 });
+
+// ---------------------------------------------------------------- UI-M1: modal confirmation dialog
+
+const CONFIRM = {
+    dialog: "#confirm-dialog",
+    title: "#confirm-dialog-title",
+    text: "#confirm-dialog-text",
+    cancel: "#confirm-dialog-cancel",
+    accept: "#confirm-dialog-accept",
+};
+
+/** Records native confirm / alert / prompt windows (there must be none) and dismisses them. */
+function watchNativeDialogs(page) {
+    const seen = [];
+    page.on("dialog", async (dialog) => {
+        seen.push(`${dialog.type()}: ${dialog.message()}`);
+        await dialog.dismiss();
+    });
+    return seen;
+}
+
+/** Test game on the pause screen (test mode has no pointer lock: pauseForTest shows it). */
+async function openPausedGame(page, { score = 0, name = null } = {}) {
+    await openTestGame(page);
+    if (name) await page.evaluate((value) => sessionStorage.setItem("player_name", value), name);
+    if (score) await page.evaluate((value) => window.__game.registerKillForTest(value), score);
+    expect(await page.evaluate(() => window.__game.pauseForTest())).toBe(true);
+    await expect(page.locator("#pause-screen")).toBeVisible();
+    await expect(page.locator(CONFIRM.dialog)).toBeHidden();
+}
+
+test("UI-M1 giving up asks in the game's modal dialog: cancel keeps the mission, confirm saves the score", async ({ page, request }) => {
+    test.setTimeout(60_000);
+    const nativeDialogs = watchNativeDialogs(page);
+    await openPausedGame(page, { score: 300, name: "Dialog QA" });
+    const score = await page.evaluate(() => window.__game.getState().score);
+    expect(score).toBeGreaterThan(0);
+    const dialog = page.locator(CONFIRM.dialog);
+
+    await page.locator("#abandon-btn").click();
+    await expect(dialog).toBeVisible();
+    // Modal for real: top layer, labelled alert dialog, the safe answer has the focus.
+    expect(await dialog.evaluate((element) => element.open && element.matches(":modal"))).toBe(true);
+    await expect(dialog).toHaveAttribute("role", "alertdialog");
+    await expect(dialog).toHaveAttribute("aria-modal", "true");
+    await expect(dialog).toHaveAccessibleName("Vzdát misi?");
+    await expect(page.locator(CONFIRM.title)).toHaveText("Vzdát misi?");
+    await expect(page.locator(CONFIRM.text)).toContainText(`Dosažené skóre ${score} se uloží do žebříčku.`);
+    await expect(page.locator(CONFIRM.cancel)).toHaveText("Zůstat v misi");
+    await expect(page.locator(CONFIRM.accept)).toHaveText("Vzdát misi");
+    await expect(page.locator(CONFIRM.cancel)).toBeFocused();
+
+    // The page under the dialog is inert: no focus, and a real click on "Pokračovat" does nothing.
+    const under = await page.evaluate(() => {
+        const resume = document.getElementById("resume-btn");
+        resume.focus();
+        const rect = resume.getBoundingClientRect();
+        return { focused: document.activeElement === resume, x: rect.x + 8, y: rect.y + 6 };
+    });
+    expect(under.focused).toBe(false);
+    await page.mouse.click(under.x, under.y);
+    await expect(dialog).toBeVisible();
+    await expect(page.locator("#pause-screen")).toBeVisible();
+
+    // No key of the game passes the dialog: movement, weapon, interact, flashlight, map, mute, fullscreen.
+    const muteLabel = await page.locator("#pause-screen [data-mute-toggle]").textContent();
+    for (const key of ["KeyW", "KeyA", "KeyS", "KeyD", "Digit2", "KeyE", "KeyQ", "KeyN", "KeyM", "KeyF"]) {
+        await page.keyboard.down(key);
+        expect(await page.evaluate(() => window.__game.getInputDebug().keys), key).toEqual([]);
+        await page.keyboard.up(key);
+    }
+    await expect(page.locator("#pause-screen [data-mute-toggle]")).toHaveText(muteLabel);
+    await expect(page.locator("#map-overlay")).toBeHidden();
+    expect(await page.evaluate(() => Boolean(document.fullscreenElement))).toBe(false);
+    await expect(dialog).toBeVisible();
+
+    // Focus trap: Tab and Shift+Tab cycle over the two buttons only.
+    const focusTrail = [];
+    for (const key of ["Tab", "Tab", "Tab", "Shift+Tab", "Shift+Tab", "Shift+Tab"]) {
+        await page.keyboard.press(key);
+        focusTrail.push(await page.evaluate(() => document.activeElement?.id ?? null));
+    }
+    expect(focusTrail).toEqual([
+        "confirm-dialog-accept", "confirm-dialog-cancel", "confirm-dialog-accept",
+        "confirm-dialog-cancel", "confirm-dialog-accept", "confirm-dialog-cancel",
+    ]);
+
+    // Esc cancels the question only: the pause stays, the mission is not over, focus returns.
+    await page.keyboard.press("Escape");
+    await expect(dialog).toBeHidden();
+    await expect(page.locator("#pause-screen")).toBeVisible();
+    await expect(page.locator("#abandon-btn")).toBeFocused();
+    expect(await page.evaluate(() => window.__game.getState().active)).toBe(false);
+
+    // Opened with the keyboard, Enter activates the focused (cancel) button.
+    await page.locator("#abandon-btn").press("Enter");
+    await expect(dialog).toBeVisible();
+    await expect(page.locator(CONFIRM.cancel)).toBeFocused();
+    await page.keyboard.press("Enter");
+    await expect(dialog).toBeHidden();
+    await expect(page.locator("#pause-screen")).toBeVisible();
+    await expect(page.locator("#gameover-screen")).toBeHidden();
+
+    // The cancelled question changed nothing: the mission goes on with its score.
+    await page.locator("#resume-btn").click();
+    await expect(page.locator("#game-screen")).toBeVisible();
+    expect(await page.evaluate(() => window.__game.getState())).toMatchObject({ active: true, score });
+
+    // Confirmed: the mission ends and the score is saved to the leaderboard.
+    expect(await page.evaluate(() => window.__game.pauseForTest())).toBe(true);
+    await page.locator("#abandon-btn").click();
+    await expect(dialog).toBeVisible();
+    // The confirming button arms 350 ms after opening (a double click must not confirm).
+    await page.waitForTimeout(400);
+    await page.locator(CONFIRM.accept).click();
+    await expect(dialog).toBeHidden();
+    await expect(page.locator("#gameover-screen")).toBeVisible();
+    await expect(page.locator("#gameover-reason")).toContainText("Mise byla přerušena");
+    await expect(page.locator("#gameover-score")).toHaveText(String(score));
+    await expect(page.locator("#gameover-save-status")).toContainText("místo v žebříčku");
+    await expect(page.locator("#retry-btn")).toBeFocused();
+    expect(await (await request.get("/partials/leaderboard")).text()).toContain("Dialog QA");
+    expect(nativeDialogs).toEqual([]);
+});
+
+test("UI-M1 leaving a running mission asks in the dialog; without a mission the title reloads at once", async ({ page }) => {
+    test.setTimeout(60_000);
+    const nativeDialogs = watchNativeDialogs(page);
+    await openPausedGame(page);
+    const dialog = page.locator(CONFIRM.dialog);
+    await page.evaluate(() => { window.__pageKept = true; });
+
+    await page.locator("#main-title").click();
+    await expect(dialog).toBeVisible();
+    await expect(page.locator(CONFIRM.title)).toHaveText("Opustit rozehranou misi?");
+    await expect(page.locator(CONFIRM.text)).toContainText("Skóre se neuloží.");
+    await expect(page.locator(CONFIRM.cancel)).toHaveText("Zůstat v misi");
+    await expect(page.locator(CONFIRM.accept)).toHaveText("Opustit misi");
+    await expect(page.locator(CONFIRM.cancel)).toBeFocused();
+    await page.keyboard.press("Escape");
+    await expect(dialog).toBeHidden();
+    await expect(page.locator("#pause-screen")).toBeVisible();
+    expect(await page.evaluate(() => window.__pageKept)).toBe(true);
+    // The title is no focus target: the screen's main button takes the focus back.
+    await expect(page.locator("#resume-btn")).toBeFocused();
+
+    // Over the settings screen with a key capture pending: the dialog's Esc is not eaten
+    // as the "new key" and the binding stays.
+    await page.locator("#pause-screen [data-open-settings]").click();
+    await expect(page.locator("#settings-screen")).toBeVisible();
+    await page.locator('[data-action="interact"]').click();
+    await expect(page.locator('[data-action="interact"]')).toHaveText("Stiskni klávesu…");
+    await page.locator("#main-title").click();
+    await expect(dialog).toBeVisible();
+    await expect(page.locator("#rebind-hint")).toHaveText("Změna zrušena.");
+    await page.keyboard.press("KeyG");
+    await page.keyboard.press("Escape");
+    await expect(dialog).toBeHidden();
+    await expect(page.locator("#settings-screen")).toBeVisible();
+    await expect(page.locator('[data-action="interact"]')).toHaveText("E");
+    await expect(page.locator("#settings-back-btn")).toBeFocused();
+    expect(await page.evaluate(() => window.__pageKept)).toBe(true);
+
+    // Confirmed: the page reloads.
+    await page.locator("#main-title").click();
+    await expect(dialog).toBeVisible();
+    await page.waitForTimeout(400);
+    await Promise.all([page.waitForEvent("load"), page.locator(CONFIRM.accept).click()]);
+    expect(await page.evaluate(() => window.__pageKept)).toBeUndefined();
+
+    // In the menu (no mission) the title reloads without a question.
+    await page.goto("/");
+    await page.locator("#player-name").fill("Titulek QA");
+    await page.locator("#join-btn").click();
+    await expect(page.locator("#menu-screen")).toBeVisible();
+    await page.evaluate(() => { window.__pageKept = true; });
+    await Promise.all([page.waitForEvent("load"), page.locator("#main-title").click()]);
+    expect(await page.evaluate(() => window.__pageKept)).toBeUndefined();
+    await expect(page.locator(CONFIRM.dialog)).toBeHidden();
+    expect(nativeDialogs).toEqual([]);
+});
+
+test("UI-M1 the dialog fits small windows, centred over the paused game", async ({ page }) => {
+    test.setTimeout(60_000);
+    await openPausedGame(page);
+    const dialog = page.locator(CONFIRM.dialog);
+    for (const [width, height] of [[1920, 1080], [1280, 720], [1024, 600], [640, 400], [480, 320]]) {
+        await page.setViewportSize({ width, height });
+        await page.locator("#abandon-btn").scrollIntoViewIfNeeded();
+        await page.locator("#abandon-btn").click();
+        await expect(dialog).toBeVisible();
+        const tag = `${width}×${height}`;
+        const layout = await page.evaluate((ids) => {
+            const box = (selector) => {
+                const rect = document.querySelector(selector).getBoundingClientRect();
+                return { left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom, width: rect.width, height: rect.height };
+            };
+            const element = document.querySelector(ids.dialog);
+            return {
+                dialog: box(ids.dialog),
+                title: box(ids.title),
+                text: box(ids.text),
+                cancel: box(ids.cancel),
+                accept: box(ids.accept),
+                scrolls: element.scrollHeight > element.clientHeight + 1,
+                modal: element.matches(":modal"),
+                font: getComputedStyle(document.querySelector(ids.cancel)).fontFamily,
+                pauseFont: getComputedStyle(document.getElementById("resume-btn")).fontFamily,
+            };
+        }, CONFIRM);
+        expect(layout.modal, tag).toBe(true);
+        expect(layout.scrolls, tag).toBe(false);
+        for (const part of ["dialog", "title", "text", "cancel", "accept"]) {
+            const rect = layout[part];
+            expect(rect.left, `${tag} ${part} left`).toBeGreaterThanOrEqual(0);
+            expect(rect.top, `${tag} ${part} top`).toBeGreaterThanOrEqual(0);
+            expect(rect.right, `${tag} ${part} right`).toBeLessThanOrEqual(width);
+            expect(rect.bottom, `${tag} ${part} bottom`).toBeLessThanOrEqual(height);
+        }
+        // Centred, and the buttons are comfortable targets in the pause screen's own font.
+        expect(Math.abs((layout.dialog.left + layout.dialog.right) / 2 - width / 2), tag).toBeLessThanOrEqual(1);
+        expect(Math.abs((layout.dialog.top + layout.dialog.bottom) / 2 - height / 2), tag).toBeLessThanOrEqual(1);
+        expect(Math.min(layout.cancel.height, layout.accept.height), tag).toBeGreaterThanOrEqual(40);
+        expect(layout.font, tag).toBe(layout.pauseFont);
+        await page.keyboard.press("Escape");
+        await expect(dialog).toBeHidden();
+        await expect(page.locator("#pause-screen")).toBeVisible();
+    }
+});
+
+test("UI-M1 production pause (real pointer lock path): the dialog opens under the CSP and Esc keeps the pause", async ({ page }) => {
+    test.setTimeout(120_000);
+    const nativeDialogs = watchNativeDialogs(page);
+    await page.addInitScript(() => {
+        window.__cspViolations = [];
+        document.addEventListener("securitypolicyviolation", (event) => {
+            window.__cspViolations.push(`${event.violatedDirective} ${event.blockedURI}`);
+        });
+    });
+    await page.goto("/");
+    await page.locator("#player-name").fill("Pauza QA");
+    await page.locator("#join-btn").click();
+    await page.locator("#start-btn").click();
+    // The run starts on the game screen; without a granted pointer lock it lands on the pause
+    // screen by itself, with one the lock is released the way Esc releases it.
+    await expect.poll(async () => page.evaluate(() => {
+        if (document.pointerLockElement) document.exitPointerLock();
+        return !document.getElementById("pause-screen").classList.contains("hidden");
+    }), { timeout: 90_000, intervals: [500] }).toBe(true);
+    const dialog = page.locator(CONFIRM.dialog);
+
+    await page.locator("#abandon-btn").click();
+    await expect(dialog).toBeVisible();
+    expect(await dialog.evaluate((element) => element.matches(":modal"))).toBe(true);
+    // A run without points: the question says that nothing will be written.
+    await expect(page.locator(CONFIRM.text)).toContainText("Bez bodů se záznam do žebříčku neukládá.");
+    await expect(page.locator(CONFIRM.cancel)).toBeFocused();
+    // The stylesheet of the dialog applied (no inline styles): transparent box, the card inside.
+    expect(await dialog.evaluate((element) => getComputedStyle(element).borderTopWidth)).toBe("0px");
+
+    await page.keyboard.press("Escape");
+    await expect(dialog).toBeHidden();
+    // Esc answered the question only: still paused, no pointer lock taken, nothing ended.
+    await expect(page.locator("#pause-screen")).toBeVisible();
+    expect(await page.evaluate(() => Boolean(document.pointerLockElement))).toBe(false);
+    await expect(page.locator("#gameover-screen")).toBeHidden();
+
+    await page.locator("#abandon-btn").click();
+    await expect(dialog).toBeVisible();
+    await page.waitForTimeout(400);
+    await page.locator(CONFIRM.accept).click();
+    await expect(page.locator("#gameover-screen")).toBeVisible();
+    await expect(page.locator("#gameover-save-status")).toContainText("neukládá");
+    expect(await page.evaluate(() => window.__cspViolations)).toEqual([]);
+    expect(nativeDialogs).toEqual([]);
+});

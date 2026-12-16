@@ -147,7 +147,7 @@ export class AiSignals {
  * `state` (state.dist(node)). Returns the source node (-1 when the graph is empty).
  */
 export function propagateNoise(graph, x, z, radius, state, rangeFactor = HEARING.rangeFactor, seedBuf = new Float64Array(2)) {
-    const source = graph.nearestNode(x, z);
+    const source = graph.nodeAt(x, z);
     if (source < 0) {
         state.begin();
         return -1;
@@ -205,6 +205,11 @@ export class Hearing {
         // Per-kind shape of the intensity over the reach (GAME-7: { gunshot: 0.4 } on the v7
         // station, HEARING.kindFalloff); linear by default.
         this.kindFalloff = options.kindFalloff ?? null;
+        // Open air between two points of one space: (sx, sz, lx, lz) → boolean, set by the v7
+        // runtime (same room or corridor and no wall on the straight line). Sound then takes
+        // the straight distance when it is shorter than the way round along the graph: a shelf
+        // in the middle of a room does not make a shot 4 m away sound 25 m far (hotfix AI-2).
+        this.direct = options.direct ?? null;
         const capacity = options.queueCapacity ?? HEARING.queueCapacity;
         this.noiseQueue = new RecordRing(capacity);
         this.signalQueue = new RecordRing(Math.max(8, capacity >> 1));
@@ -244,7 +249,10 @@ export class Hearing {
     _matches(record, sample, isSignal) {
         if (record.isSignal !== isSignal || record.kind !== sample.kind) return false;
         if (isSignal ? record.sourceId !== (sample.sourceId ?? -1) : record.source !== sample.source) return false;
-        if ((sample.time ?? 0) - record.windowStart > this.mergeWindow + 1e-9) return false;
+        // Outside the merge window. A sample older than the record (the game clock restarted:
+        // a test harness stepping two clocks) is a new sound, never a repeat of the old one.
+        const age = (sample.time ?? 0) - record.windowStart;
+        if (age > this.mergeWindow + 1e-9 || age < -1e-9) return false;
         const dx = record.x - sample.x;
         const dz = record.z - sample.z;
         return dx * dx + dz * dz <= this.mergeDistance * this.mergeDistance;
@@ -392,7 +400,13 @@ export class Hearing {
             const agent = agents[this.candidates[index]];
             if (!agent || agent.dead) continue;
             if (record.isSignal && record.sourceId >= 0 && agent.id === record.sourceId) continue;
-            const dist = soundDistance(this.state, agent.navNode ?? -1, agent.distToNode ?? 0);
+            let dist = soundDistance(this.state, agent.navNode ?? -1, agent.distToNode ?? 0);
+            if (this.direct !== null && agent.pos) {
+                const dx = agent.pos.x - record.x;
+                const dz = agent.pos.z - record.z;
+                const straight = Math.sqrt(dx * dx + dz * dz);
+                if (straight < dist && straight <= reach && this.direct(record.x, record.z, agent.pos.x, agent.pos.z)) dist = straight;
+            }
             if (!Number.isFinite(dist)) continue;
             const intensity = hearingIntensity(dist, record.radius, this.hearingMultOf(agent, record), falloff);
             if (intensity <= 0) continue;

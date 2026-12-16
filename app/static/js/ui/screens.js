@@ -5,9 +5,11 @@ import { loadLeaderboard } from "../api.js";
 import { accuracy, formatDuration, formatPercent, UPGRADES } from "../progression.js";
 import { TOTAL_SURVIVORS } from "../game/state.js";
 import { LEVEL_THREATS_V7 } from "../config/level-threats.js";
+import { dismissConfirm } from "./dialog.js";
 import { bossLabel, enemyLabel } from "./text.js";
 
 let screenObserver = null;
+let currentScreenId = null;
 
 /** Registers the single listener told about every showScreen() (SessionState.screen). */
 export function observeScreens(callback) {
@@ -15,6 +17,10 @@ export function observeScreens(callback) {
 }
 
 export function showScreen(screenId) {
+    // UI-M1: a question asked over another screen does not survive the change (its answer
+    // would act on a screen the player no longer sees); the same screen again keeps it.
+    if (screenId !== currentScreenId) dismissConfirm();
+    currentScreenId = screenId;
     document.querySelectorAll(".screen").forEach((screen) => screen.classList.add("hidden"));
     const screen = document.getElementById(screenId);
     screen?.classList.remove("hidden");

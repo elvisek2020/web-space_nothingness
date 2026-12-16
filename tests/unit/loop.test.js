@@ -269,6 +269,31 @@ describe("GameLoop.frame", () => {
         expect(frame).toHaveBeenCalledTimes(3);
     });
 
+    it("the frame cap never skips a frame while the visible canvas is empty (REN-1)", () => {
+        const ctx = frameContext();
+        const loop = new GameLoop(ctx);
+        vi.stubGlobal("requestAnimationFrame", () => {});
+        const frame = vi.spyOn(loop, "frame").mockImplementation(() => {});
+        loop.frameCap = { shouldRender: () => false };
+        loop._tick(1);
+        expect(frame).not.toHaveBeenCalled(); // the canvas still holds the previous frame
+        // The canvas was reallocated (window resize, new pixel ratio): the browser would
+        // present it empty, so this callback is drawn although the cap says skip.
+        ctx.rendering.needsRedraw = true;
+        loop._tick(2);
+        expect(frame).toHaveBeenCalledTimes(1);
+        ctx.rendering.needsRedraw = false;
+        loop._tick(3);
+        expect(frame).toHaveBeenCalledTimes(1);
+        // Hidden canvas (pause, menu): nothing to protect, the cap decides.
+        ctx.rendering.needsRedraw = true;
+        vi.stubGlobal("document", { body: { classList: { contains: () => false } } });
+        loop._tick(4);
+        expect(frame).toHaveBeenCalledTimes(1);
+        vi.unstubAllGlobals();
+        vi.restoreAllMocks();
+    });
+
     it("warns about runtime compiles in ?debug=1 (shared monitor)", () => {
         const previous = perf.onCompile;
         perf.onCompile = null;
@@ -437,7 +462,8 @@ describe("level systems (old animate/tickGame body)", () => {
             ["survivors", player],
             ["turret", 0.02, level.enemies],
             ["selfDestruct", 0.02, player],
-            ["radar", player, [], [], [], 4],
+            // MAP-1: the sixth argument is the minimap's sensor mask (null without a minimap).
+            ["radar", player, [], [], [], 4, null],
         ]);
         expect(ctx.run.sectorStats.seconds).toBeCloseTo(0.02);
         expect(ctx.combo.expire).toHaveBeenCalledWith(4);

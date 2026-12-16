@@ -39,17 +39,18 @@ import { BOSS_GROUPS, LEVEL_THREATS_V7 } from "../../config/level-threats.js";
 import { EnemyManager as LegacyEnemyManager } from "../../enemies.js";
 import { effectMaterial } from "../../render/materials.js";
 import { createGlowSprite, createParticleBurst, disposeObject3D, getVisuals } from "../../visual-utils.js";
-import { bossGroundY, calculateBallisticVelocity, clampBossJumpY, STALKER_STATES } from "../../stalker-physics.js";
+import { bossGroundY, calculateBallisticVelocity, STALKER_STATES } from "../../stalker-physics.js";
 import { AgentHash } from "../agent-hash.js";
 import { FACE, GAIT, MOVE } from "../behavior-defaults.js";
 import { ATTACK_PHASE, WINDUP_TURN_SCALE } from "../attacks.js";
 import { Brain, hearingMultiplier, seesPlayer } from "../brain.js";
-import { DOOR_STATE, HEARING, LOS } from "../defaults.js";
+import { DOOR_STATE, HEARING, LOS, NODE_KIND } from "../defaults.js";
 import { PacingDirector, planPopulation } from "../director.js";
+import { GRID_PATH, GridPath } from "../grid-path.js";
 import { AiSignals, Hearing } from "../hearing.js";
 import { clearanceAt, fromWorldData, navSizeClass } from "../level-adapter.js";
 import { CollisionGrid } from "../los.js";
-import { headingTowards } from "../math.js";
+import { DEG, headingTowards, wrapAngle } from "../math.js";
 import { SOUND_SEARCH } from "../nav-graph.js";
 import { NO_PATH, PathService } from "../path-service.js";
 import { Scheduler } from "../scheduler.js";
@@ -109,6 +110,38 @@ const UNSTICK = Object.freeze({ after: 0.1, weight: 1.2, step: 0.5 });
 // Hunt mode for ceiling stalkers (GAME-3): a ping keeps them hunting this long (the director
 // pings every 10 s); no progress along the graph for stuckSeconds on the ceiling → drop down.
 const STALKER_HUNT = Object.freeze({ seconds: 15, stuckSeconds: 4, progress: 1 });
+/**
+ * Chasing around props on the walk grid (hotfix AI-2): within `range` m of the player, when
+ * the way along the graph is not much longer than the straight line (same room, a shelf in
+ * between), the chaser plans the whole way on the grid; `refresh` s or `moved` m of the
+ * player re-plan it, a failed search waits `retry` s.
+ */
+const GRID_CHASE = Object.freeze({ range: 16, detourRatio: 1.6, detourSlack: 8, refresh: 0.4, moved: 0.75, retry: 0.6, hold: 1, farRetry: 1.5, keepSlack: 6 });
+const ROUTE_CAPACITY = 256; // waypoints of one follower route (graph nodes + the local legs)
+const DOOR_NOISE_PLAYER_RANGE = 4.5; // a door noise counts when the player is this close to the door (m)
+const GRID_CORNER = 0.45; // corner rounding of a route with walk-grid legs (m): they hug the props
+/**
+ * A chaser whose node has no way to the player's node in the graph of its body (hotfix AI-3,
+ * second pass). The class graph is a sparse and cautious skeleton of the floor a body really
+ * walks: a direct chase leads a boss onto floor whose node has no edge wide enough (a strip
+ * between a machine and a pillar, a side room behind a tight row of crates), and the player
+ * may stand on such floor too. There the walk grid decides, with one flood of the floor the
+ * body reaches within `range` m:
+ *   GRID    the whole way to the player,
+ *   EXIT    a node from which the graph leads on (a finite flow distance, or a component that
+ *           gets at least `exitGain` m closer to the player than the own one and the body),
+ *   NODE    the node of the own component nearest to the player (walked along the graph;
+ *           "nearest" by the walk of a small body from the player, not through walls),
+ *   PARTIAL the reachable floor nearest to the player; there the body holds.
+ * `replan` s between two plans, `moved` m of the player re-plan a GRID route after `minGap` s.
+ */
+/**
+ * MOVE.DIRECT / SLOT look ahead: every `interval` s a thick line to a goal farther than
+ * `minDistance` m; a prop in it sends the agent round for `detour` s (then it looks again).
+ */
+const DIRECT_CHECK = Object.freeze({ interval: 0.3, minDistance: 1, detour: 1.5 });
+const OFF = Object.freeze({ NONE: 0, GRID: 1, EXIT: 2, NODE: 3, PARTIAL: 4 });
+const OFF_GRAPH = Object.freeze({ range: 16, exitGain: 2, nodeGain: 1, replan: 1, minGap: 0.15, moved: 0.75, unwalked: 40 });
 
 function nowMs() {
     return globalThis.performance?.now?.() ?? 0;
@@ -179,9 +212,31 @@ export class EnemyManagerV7 extends LegacyEnemyManager {
         this._doorSight = this.collision?.kind === "v7" && typeof this.collision.hasLineOfSight === "function";
         this._doorVersion = -1;
         this._doorLocks = 0;
+        this._lockBoxes = [];
         this._syncDoors();
         this._roomCeiling = Float32Array.from(this.nav.rooms, (room) => room.ceilingY);
         this.ventRuntime = new VentRuntime(this);
+        // Local legs around the props on the walk grid (hotfix AI-2): agent → first node, last
+        // node → the goal point, a chaser → the player behind a shelf.
+        this.gridPath = this.nav.walkGrid?.cells && this.nav.clearance ? new GridPath(this.nav.walkGrid, this.nav.clearance) : null;
+        this._barrierBoxes = [];
+        this._syncBarriers(); // _ensureGrid ran before the planner existed
+        this._labels = []; // per size class: components of the class graph (_classLabels)
+        this._labelQueue = null;
+        this._routeX = new Float32Array(ROUTE_CAPACITY);
+        this._routeZ = new Float32Array(ROUTE_CAPACITY);
+        this._routeN = 0;
+        this._routeGrid = false; // the scratch route holds a leg planned on the walk grid
+        this._routePartial = false; // … that ends at the reachable spot nearest to its goal
+        // the real body against the real colliders (GridPath's second pass: gaps of 1–1.5 m)
+        this._exactR = 0;
+        this._exact = {
+            key: 0,
+            fit: (k) => !this.collision.isBlocked(this.gridPath.cellX(k), this.gridPath.cellZ(k), this._exactR),
+            clear: (ax, az, bx, bz) => this.losGrid.thickClear(ax, az, bx, bz, this._exactR),
+        };
+        // sound crosses a room in a straight line over the props (walls still block it)
+        if (this.gridPath) this.hearing.direct = (sx, sz, lx, lz) => this._sameSpace(sx, sz, lx, lz);
 
         // --- per-frame scratch (no allocations in the hot loop) ---
         this.agents = [];
@@ -233,6 +288,13 @@ export class EnemyManagerV7 extends LegacyEnemyManager {
             perceptionEnabled: true,
             nodeOfAgent: (id) => this.agentById.get(id)?.navNode ?? -1,
             thickClear: (ax, az, bx, bz, r) => this.losGrid.thickClear(ax, az, bx, bz, r),
+            // would the agent see the player from (x, z)? One ray of the frame budget; without
+            // budget the spot is not judged (true).
+            sightFrom: (agent, x, z) => {
+                if (!this.scheduler.takeRay()) return true;
+                const eyeY = (this.world.floorY ?? 0) + agent.radius * LOS.eyeHeightFactor + LOS.eyeHeightOffset;
+                return this._sightClear(x, eyeY, z, this.player.x, this.player.y - LOS.playerHeadOffset, this.player.z);
+            },
             hooks: {
                 onAlerted: (agent, cause) => this._onAlerted(agent, cause),
                 onStateChange: null,
@@ -264,6 +326,9 @@ export class EnemyManagerV7 extends LegacyEnemyManager {
             pathRequests: 0,
             pathRequestsWindow: [],
             spawned: 0,
+            gridLegs: 0,
+            unpinned: 0,
+            offGraphPlans: 0,
         };
         this.lastContactAt = 0;
 
@@ -318,8 +383,24 @@ export class EnemyManagerV7 extends LegacyEnemyManager {
             graph.setDoorAcoustics(i, code === DOOR_STATE.CLOSED);
         }
         this._doorLocks = locks;
-        // a lock may cut a path in progress: everybody on a path asks again
-        if (lockChanged) for (let i = 0; i < this.enemies.length; i += 1) if (this.enemies[i].pathGoal >= 0) this.enemies[i].pathGoal = -2;
+        // boxes of the locked leaves: dynamic colliders, so barriers of the local planner
+        // (_syncBarriers): no walk-grid leg crosses them and a body caught in one steps out
+        this._lockBoxes.length = 0;
+        if (locks > 0) {
+            const colliders = collision.colliders ?? [];
+            for (let i = 0; i < colliders.length; i += 1) if (colliders[i].type === "door-locked") this._lockBoxes.push(colliders[i]);
+        }
+        if (lockChanged) {
+            for (let i = 0; i < this.enemies.length; i += 1) {
+                const enemy = this.enemies[i];
+                if (enemy.dead) continue;
+                // a lock may cut a path in progress: everybody on a path asks again
+                if (enemy.pathGoal >= 0) enemy.pathGoal = -2;
+                // … and a body that stood in the passage steps out of the leaf's box (it could
+                // not move at all there: two crawlers stood in a sealed arena door for good)
+                if (locks > 0 && enemy.loco) this._unpin(enemy);
+            }
+        }
     }
 
     /**
@@ -348,6 +429,67 @@ export class EnemyManagerV7 extends LegacyEnemyManager {
         const r = Math.floor((point.z - grid.originZ) / cell + 1e-6);
         if (c < 0 || r < 0 || c >= grid.cols || r >= grid.rows) return -1;
         return grid.roomIndex[r * grid.cols + c] - 1;
+    }
+
+    /**
+     * Two points of one room or corridor with nothing but props between them (no wall on the
+     * straight line): sound and the proximity sense cross it directly (hotfix AI-2).
+     */
+    _sameSpace(ax, az, bx, bz) {
+        const planner = this.gridPath;
+        const rooms = this.nav.walkGrid?.roomIndex;
+        if (!planner || !rooms) return false;
+        const ka = planner.cellOf(ax, az);
+        const kb = planner.cellOf(bx, bz);
+        if (ka < 0 || kb < 0 || rooms[ka] === 0 || rooms[ka] !== rooms[kb]) return false;
+        return planner.openAir(ax, az, bx, bz);
+    }
+
+    /**
+     * A follower route with walk-grid legs: tight corners and no string pulling on top of the
+     * planner's own. losGrid.thickClear lets an agent that touches a corner "slide along" the
+     * box it touches (C4), which is right on a graph route through door centres; a grid leg
+     * comes to a door jamb or a shelf end diagonally, and the pulled short cut past that
+     * corner wedged the agent there.
+     */
+    _gridRoute(follower) {
+        follower.maxCorner = GRID_CORNER;
+        follower.pullMargin = Infinity;
+    }
+
+    _routePush(x, z) {
+        if (this._routeN >= ROUTE_CAPACITY) return false;
+        this._routeX[this._routeN] = x;
+        this._routeZ[this._routeN] = z;
+        this._routeN += 1;
+        return true;
+    }
+
+    /**
+     * Appends the way a → b for the agent's body to the scratch route: b itself when the
+     * straight line is clear, otherwise the leg around the props planned on the walk grid
+     * (one A* unit of the frame budget). false = no leg now (no budget or no way within the
+     * local search): the caller keeps what it has. Colliders added at runtime (locked door
+     * leaves, barrels, the turret) are barriers of the planner (_syncBarriers), so a leg ends
+     * in front of a locked leaf and goes round a barrel.
+     * partial = true accepts a leg to the reachable spot nearest to b when b itself lies behind
+     * a gap too narrow for this body (this._routePartial tells).
+     */
+    _routeLeg(agent, ax, az, bx, bz, partial = false) {
+        const r = agent.radius * MOVE_RADIUS_RATIO;
+        this._routePartial = false;
+        if (this.losGrid.thickClear(ax, az, bx, bz, r)) return this._routePush(bx, bz);
+        const planner = this.gridPath;
+        if (!planner || !this.scheduler.takeAstar()) return false;
+        this._exactR = r;
+        this._exact.key = Math.round(r * 1000) + (this.collision.version ?? 0) * 100000;
+        const count = planner.find(ax, az, bx, bz, r, this._exact, partial);
+        if (count === 0 || this._routeN + count > ROUTE_CAPACITY) return false;
+        this._routePartial = planner.partial;
+        this.stats.gridLegs += 1;
+        this._routeGrid = true;
+        for (let i = 0; i < count; i += 1) this._routePush(planner.xs[i], planner.zs[i]);
+        return true;
     }
 
     /** Ceiling height at a point: the room's ceiling, the sector's outside every room. */
@@ -392,7 +534,7 @@ export class EnemyManagerV7 extends LegacyEnemyManager {
      */
     _ownClass(agent) {
         const graph = this.graph;
-        const node = graph.nearestNode(agent.group.position.x, agent.group.position.z);
+        const node = graph.nodeAt(agent.group.position.x, agent.group.position.z);
         if (node < 0) return agent.navClass;
         const state = this._classSearch ??= graph.createSearchState();
         for (let sizeClass = agent.sizeClass; sizeClass > agent.navClass; sizeClass -= 1) {
@@ -429,6 +571,31 @@ export class EnemyManagerV7 extends LegacyEnemyManager {
         this._gridVersion = version;
         this._gridCount = colliders.length;
         this.losGrid.build(colliders, version);
+        this._syncBarriers();
+    }
+
+    /**
+     * Colliders the walk grid does not know (added at runtime: barrels, the player's turret,
+     * the leaves of locked doors) become barriers of the local planner, on every change of the
+     * collision. Its first pass plans on the walk grid's clearance alone: without them a leg
+     * led straight through a barrel in a corridor, and a boss pressed against it for good.
+     */
+    _syncBarriers() {
+        const planner = this.gridPath;
+        if (!planner) return;
+        const colliders = this.collision?.colliders ?? [];
+        const cells = this.nav.walkGrid.cells;
+        const boxes = this._barrierBoxes ??= [];
+        boxes.length = 0;
+        for (let i = 0; i < colliders.length; i += 1) {
+            const c = colliders[i];
+            const x = c.cx ?? (c.minX + c.maxX) / 2;
+            const z = c.cz ?? (c.minZ + c.maxZ) / 2;
+            // a static collider stands on a cell marked as blocked (2) or outside the floor (0)
+            const k = planner.cellOf(x, z);
+            if (k >= 0 && cells[k] === 1) boxes.push(c);
+        }
+        planner.setBarriers(boxes);
     }
 
     start() {
@@ -560,6 +727,7 @@ export class EnemyManagerV7 extends LegacyEnemyManager {
             cooldownMultiplier: 1,
             // a short random first delay (telegraphed attacks: no long initial cooldown)
             attackTimer: rng.float() * Math.min(1, definition.attackCooldown),
+            // unused since the boss hop is gone (AI-1); the draw keeps the per-agent random sequence
             jumpTimer: 1 + rng.float() * 2,
             summonTimer: 6,
             summonsLeft: 10,
@@ -603,7 +771,7 @@ export class EnemyManagerV7 extends LegacyEnemyManager {
         if (agent.sizeClass > agent.navClass) agent.navClass = this._ownClass(agent);
         if (definition.ceilingStalker) group.position.y = this._stalkerHangY(agent);
         if (definition.ceilingStalker) group.userData.model.rotation.z = Math.PI;
-        this._rescueIfStuck(agent);
+        if (!this._rescueIfStuck(agent)) this._unpin(agent);
         agent.rig = group.userData.rig ?? null;
         agent.swarm = swarm;
         if (agent.rig && swarm) agent.rig.floorY = this.world.floorY ?? 0;
@@ -745,6 +913,40 @@ export class EnemyManagerV7 extends LegacyEnemyManager {
         return !this._isFreeSpot(point.x, point.z, probe / 0.85);
     }
 
+    /**
+     * Pinned: the body overlaps a collider by a little (spawned by a summon or a test next to
+     * a wall, a turret appeared beside it, or it stands in the passage of a door that is locked:
+     * the leaf's box is a barrier of the planner, GridPath.setBarriers). moveCircle refuses every step from
+     * such a spot, and the embedded test below (r × STUCK_PROBE_RATIO) does not see it, so the
+     * agent stood there for good. Steps onto the nearest floor cell that fits the body
+     * (≤ 2 m). The probe is 3 cm under the move radius: an agent that merely touches a wall
+     * it walked to is not pinned (the invariant behind STUCK_PROBE_RATIO < MOVE_RADIUS_RATIO).
+     */
+    _unpin(enemy) {
+        const planner = this.gridPath;
+        if (!planner || enemy.inVent || enemy.definition.ceilingStalker || enemy.static) return false;
+        const position = enemy.group.position;
+        const r = enemy.radius * MOVE_RADIUS_RATIO;
+        if (!this.collision.isBlocked(position.x, position.z, r - 0.03)) return false;
+        // through a barrier: a body in the passage of a locked door steps out of the leaf's box
+        const cell = planner.snap(position.x, position.z, r + 0.04, true);
+        if (cell < 0) return false;
+        const x = planner.cellX(cell);
+        const z = planner.cellZ(cell);
+        if (this.collision.isBlocked(x, z, r)) return false;
+        position.x = x;
+        position.z = z;
+        if (enemy.loco) {
+            enemy.loco.x = x;
+            enemy.loco.z = z;
+            enemy.loco.vx = 0;
+            enemy.loco.vz = 0;
+            enemy.loco.blocked = 0;
+        }
+        this.stats.unpinned += 1;
+        return true;
+    }
+
     /** Genuinely embedded (probe r × STUCK_PROBE_RATIO): move to the nearest free nav node. */
     _rescueIfStuck(enemy) {
         if (enemy.inVent) return false;
@@ -814,6 +1016,15 @@ export class EnemyManagerV7 extends LegacyEnemyManager {
 
     _handleHear(agent, intensity, record) {
         if (agent.dead) return;
+        // A door opens for every actor (world/doors.js DOOR_RULES: 2.6 m, blast doors 3.5 m) and
+        // its noise does not say for whom. Only a door the player stands at is news: a creature
+        // that walked through one used to hear it at full intensity and "investigate" its own
+        // door instead of what it was after (hotfix AI-2).
+        if (record.kind === "door" && !record.isSignal) {
+            const dx = this.player.x - record.x;
+            const dz = this.player.z - record.z;
+            if (dx * dx + dz * dz > DOOR_NOISE_PLAYER_RANGE * DOOR_NOISE_PLAYER_RANGE) return;
+        }
         this._heardCount += 1;
         if (agent.legacyStalker) {
             if (!this.perceptionEnabled || this.graceRemaining > 0) return;
@@ -884,7 +1095,7 @@ export class EnemyManagerV7 extends LegacyEnemyManager {
         const dx = position.x - this._playerQueryX;
         const dz = position.z - this._playerQueryZ;
         if (tracked.node < 0 || dx * dx + dz * dz > PLAYER_NODE_REQUERY * PLAYER_NODE_REQUERY) {
-            tracked.node = this.graph.nearestNode(position.x, position.z);
+            tracked.node = this.graph.nodeAt(position.x, position.z);
             this._playerQueryX = position.x;
             this._playerQueryZ = position.z;
             const roomId = this.collision?.roomAt?.(position.x, position.z) ?? null;
@@ -902,7 +1113,7 @@ export class EnemyManagerV7 extends LegacyEnemyManager {
         const dx = position.x - agent.nodeX;
         const dz = position.z - agent.nodeZ;
         if (force || agent.navNode < 0 || dx * dx + dz * dz > NODE_REQUERY * NODE_REQUERY) {
-            agent.navNode = this.graph.nearestNode(position.x, position.z);
+            agent.navNode = this.graph.nodeAt(position.x, position.z);
             agent.nodeX = position.x;
             agent.nodeZ = position.z;
         }
@@ -1035,7 +1246,6 @@ export class EnemyManagerV7 extends LegacyEnemyManager {
                 agent.attackTimer = agent.timers.attack;
             }
             if (agent.timers.stun > 0) agent.timers.stun = Math.max(0, agent.timers.stun - delta);
-            agent.jumpTimer -= delta;
             agent.hitTimer = Math.max(0, agent.hitTimer - delta);
             if (agent.burnRemaining > 0) {
                 agent.burnRemaining -= delta;
@@ -1045,6 +1255,9 @@ export class EnemyManagerV7 extends LegacyEnemyManager {
             if (agent.dead) continue;
             this._followCeiling(agent, delta);
             if (agent.legacyStalker) {
+                // A stalker boss in its fight hunts for good (hotfix AI-3): along the graph to
+                // the player, on foot where the ceiling ends, no return to the ceiling.
+                if (agent.relentless && !passive) this._huntStalker(agent);
                 this._updateStalker(agent, delta, elapsed, player, passive);
                 this._animateAgent(agent, delta);
                 this._footsteps(agent, delta);
@@ -1118,9 +1331,15 @@ export class EnemyManagerV7 extends LegacyEnemyManager {
         agent.schedCombat = PURSUIT.has(agent.aiSub);
         // AI LOD (01 §6.2): on screen = in the frustum and in a visible room or a neighbour of the camera's
         agent.schedOnScreen = distance <= 30 && this._roomActive(agent) && this._inView(agent);
+        agent.presence = 0;
         if (agent.legacyStalker || agent.inVent) {
             agent.wantsLos = false;
             return;
+        }
+        // Proximity sense (hotfix AI-2): a few metres away in the same space, no line of sight
+        // needed (a shelf or a crate island in between does not hide the player for ever).
+        if (this.perceptionEnabled && euclid < PERCEPTION.presenceRange && this._sameSpace(position.x, position.z, player.x, player.z)) {
+            agent.presence = 1 - euclid / PERCEPTION.presenceRange;
         }
         // Cheap sight prefilter (doc 03, 7.2): range, angle, room hops; a ray only when worth it.
         const query = agent.sight;
@@ -1173,6 +1392,8 @@ export class EnemyManagerV7 extends LegacyEnemyManager {
         let speed = this._gaitSpeed(agent, intent.gait) * intent.speedScale;
         let seekX = 0;
         let seekZ = 0;
+        let detouring = false; // DIRECT / SLOT walked round an obstacle along a route
+        let holding = false; // MOVE.FLOW with no way closer: the body waits where it is
         switch (intent.move) {
             case MOVE.PATH:
                 if (this._followPath(agent, dt, speed)) {
@@ -1190,17 +1411,58 @@ export class EnemyManagerV7 extends LegacyEnemyManager {
                     speed *= this._steerOut.speedScale;
                 } else {
                     speed = 0;
+                    holding = true;
                 }
                 break;
             case MOVE.DIRECT:
             case MOVE.SLOT:
-                if (intent.goal.valid && agent.directDetourUntil > this.clock) {
+                // A prop in the straight line of a fighter (hotfix AI-2: a hunter stood 2.7 m from
+                // the player it saw over a bunk for 20 s; the wall feelers cancelled its push into
+                // the bunk, so the "blocked" detour below never started): look before pushing, a
+                // ray of the frame budget every DIRECT_CHECK s, and go round at once. (The short
+                // careful step of a suspicious creature keeps the old push and slide.)
+                if (intent.goal.valid && PURSUIT.has(agent.aiSub) && !(agent.directDetourUntil > this.clock) && this.clock >= agent.directCheckAt) {
+                    const gx = intent.goal.x - position.x;
+                    const gz = intent.goal.z - position.z;
+                    if (gx * gx + gz * gz > DIRECT_CHECK.minDistance * DIRECT_CHECK.minDistance && this.scheduler.takeRay()) {
+                        agent.directCheckAt = this.clock + DIRECT_CHECK.interval;
+                        if (!this.losGrid.thickClear(position.x, position.z, intent.goal.x, intent.goal.z, agent.radius * MOVE_RADIUS_RATIO)) {
+                            // the way round on the walk grid, to the goal or as close as the body gets
+                            this._routeN = 0;
+                            this._routeGrid = false;
+                            if (this._routeLeg(agent, position.x, position.z, intent.goal.x, intent.goal.z, true)) {
+                                agent.follower.setPoints(this._routeX, this._routeZ, this._routeN);
+                                this._gridRoute(agent.follower);
+                                agent.directDetourUntil = this.clock + DIRECT_CHECK.detour;
+                                agent.detourGrid = true;
+                            } else {
+                                // none (or no budget now): the old push and slide, another look later
+                                agent.directCheckAt = this.clock + DIRECT_CHECK.detour;
+                            }
+                        }
+                    }
+                }
+                if (intent.goal.valid && agent.directDetourUntil > this.clock && agent.detourGrid) {
+                    const out = agent.follower.steer(position.x, position.z, Math.max(speed, 0.1), agent.locoProfile.decel, this._steerOut);
+                    if (!out.done && agent.follower.count > 0) {
+                        seekX = out.x - position.x;
+                        seekZ = out.z - position.z;
+                        speed *= out.speedScale;
+                        detouring = true;
+                    } else {
+                        // round it: straight on from the next frame
+                        agent.directDetourUntil = 0;
+                        agent.detourGrid = false;
+                        speed = 0;
+                    }
+                } else if (intent.goal.valid && agent.directDetourUntil > this.clock) {
                     // the straight line is blocked (door frame, prop): round it by the graph for a while
-                    if (intent.goalNode < 0) intent.goalNode = this.graph.nearestNode(intent.goal.x, intent.goal.z);
+                    if (intent.goalNode < 0) intent.goalNode = this.graph.nodeAt(intent.goal.x, intent.goal.z);
                     if (this._followPath(agent, dt, speed)) {
                         seekX = this._steerOut.x - position.x;
                         seekZ = this._steerOut.z - position.z;
                         speed *= this._steerOut.speedScale;
+                        detouring = true;
                     } else {
                         speed = 0;
                     }
@@ -1217,7 +1479,11 @@ export class EnemyManagerV7 extends LegacyEnemyManager {
             default:
                 speed = 0;
         }
-        if (intent.move !== MOVE.PATH && !(agent.directDetourUntil > this.clock && (intent.move === MOVE.DIRECT || intent.move === MOVE.SLOT))) {
+        if (
+            intent.move !== MOVE.PATH
+            && !(agent.directDetourUntil > this.clock && (intent.move === MOVE.DIRECT || intent.move === MOVE.SLOT))
+            && !(intent.move === MOVE.FLOW && agent.approachNode >= 0) // a boss walking to the nearest node it reaches
+        ) {
             agent.pathGoal = -1;
         }
 
@@ -1275,10 +1541,30 @@ export class EnemyManagerV7 extends LegacyEnemyManager {
             desired.z += gradient.z * speed * UNSTICK.weight;
         }
         let lookHeading = NaN;
-        if (intent.faceMode === FACE.LOOK && intent.look.valid) {
+        // On a way round an obstacle the body faces where it walks: an engaged agent looks at
+        // the player, and a route that starts sideways lies outside its move cone (a hunter
+        // behind a row of cryo pods stood for good with a route it could not take).
+        if (detouring) {
+            lookHeading = NaN;
+        } else if (holding && PLAYER_GOAL_STATES.has(agent.aiSub)) {
+            // A chaser that waits as close as it gets turns to the player. It used to keep the
+            // heading it arrived with: a queen 16 m from the player in a clear line stood with
+            // her side to it, did not see it (field of view) and never spat.
+            const lx = this.player.x - position.x;
+            const lz = this.player.z - position.z;
+            lookHeading = lx * lx + lz * lz > 0.01 ? Math.atan2(lx, lz) : loco.heading;
+        } else if (intent.faceMode === FACE.LOOK && intent.look.valid) {
             const lx = intent.look.x - position.x;
             const lz = intent.look.z - position.z;
             if (lx * lx + lz * lz > 0.01) lookHeading = Math.atan2(lx, lz); // headingTowards
+            // Looking at the player while a route (flow, path) starts off to the side: outside the
+            // move cone of that heading the body cannot walk at all (a queen 18 m from the
+            // player, a hair out of her range, stood there looking at it). It faces the way it
+            // walks until the route swings round.
+            if (speed > 0 && (intent.move === MOVE.FLOW || intent.move === MOVE.PATH) && (seekX !== 0 || seekZ !== 0) && Number.isFinite(lookHeading)) {
+                const off = Math.abs(wrapAngle(Math.atan2(seekX, seekZ) - lookHeading));
+                if (off > (profile.moveConeDeg ?? 180) * DEG && !(profile.strafe > 0)) lookHeading = NaN;
+            }
         } else if (intent.faceMode === FACE.FIXED || (speed <= 0 && !(desired.x || desired.z))) {
             lookHeading = loco.heading;
         }
@@ -1320,13 +1606,23 @@ export class EnemyManagerV7 extends LegacyEnemyManager {
         // a planned duct starts at its entry floor node (doc 03, 8.8)
         if (agent.ventPlan && this.ventRuntime.tryEnter(agent)) return;
         if (block !== BLOCK.NONE && (intent.move === MOVE.DIRECT || intent.move === MOVE.SLOT) && !(agent.directDetourUntil > this.clock)) {
+            agent.detourGrid = false; // by the graph this time
             agent.directDetourUntil = this.clock + 2.5;
             agent.pathGoal = -2;
         }
         if (block === BLOCK.REPLAN) {
             agent.pathGoal = -2; // ask again from the current node
+            // a chaser pinned on its way: re-plan the leg around the props from where it stands
+            agent.flowAge = Infinity;
+            agent.flowNode = -1;
+            agent.gridRetryAt = 0;
+            // … and an off-graph plan is made anew, with nothing kept from the one that got pinned
+            agent.approachAt = 0;
+            agent.approachFor = -1;
         } else if (block === BLOCK.RESCUE) {
-            if (!this._rescueIfStuck(agent)) {
+            if (this._unpin(agent)) {
+                agent.pathGoal = -2; // free again: plan from the new spot
+            } else if (!this._rescueIfStuck(agent)) {
                 // Not embedded, just pinned: tell the brain the goal is unreachable.
                 this.paths.cancel(agent.id);
                 this.paths.results.set(agent.id, NO_PATH);
@@ -1436,13 +1732,9 @@ export class EnemyManagerV7 extends LegacyEnemyManager {
                     }
                     // a duct on the way: the follower walks to its entry, the vent runtime takes over there
                     const floorCount = this.ventRuntime.splitPath(agent, path, path.length);
-                    follower.setFromNodes(this.graph, path, floorCount);
-                    if (intent.goal.valid && floorCount === path.length) {
-                        const last = path[path.length - 1];
-                        const ex = intent.goal.x - this.graph.x[last];
-                        const ez = intent.goal.z - this.graph.z[last];
-                        if (ex * ex + ez * ez > 0.25) follower.appendPoint(intent.goal.x, intent.goal.z);
-                    }
+                    this._buildRoute(agent, path, floorCount, intent.goal.valid && floorCount === path.length ? intent.goal : null);
+                    follower.setPoints(this._routeX, this._routeZ, this._routeN);
+                    if (this._routeGrid) this._gridRoute(follower);
                     follower.needsRepull = true;
                 }
                 if (follower.count === 0) return false;
@@ -1455,14 +1747,92 @@ export class EnemyManagerV7 extends LegacyEnemyManager {
         return !out.done;
     }
 
-    /** MOVE.FLOW: straight at the player when the way is clear, else the flow field's next hops. */
+    /**
+     * Follower route of a graph path into the scratch buffers (hotfix AI-2). The graph is
+     * sparse inside rooms, so the ends are walked on the walk grid when a prop stands in the
+     * straight line: agent → first node (skipped when the second node is in a clear line) and
+     * last node → the exact goal point. Without a way for a leg the old straight line stays.
+     */
+    _buildRoute(agent, path, count, goal) {
+        const graph = this.graph;
+        const position = agent.group.position;
+        const r = agent.radius * MOVE_RADIUS_RATIO;
+        this._routeN = 0;
+        this._routeGrid = false;
+        if (count <= 0) return 0;
+        let from = 0;
+        const x0 = graph.x[path[0]];
+        const z0 = graph.z[path[0]];
+        const dx0 = x0 - position.x;
+        const dz0 = z0 - position.z;
+        if (goal) {
+            // The goal point in the agent's own neighbourhood: straight for it around the props,
+            // no detour over the nodes. One node: always. More nodes: when the goal is near and
+            // the way on the grid is not much longer than the graph's estimate (the graph often
+            // joins the two halves of a room split by a row of shelves only through the corridor,
+            // or leads to the goal's node through a gap this body does not fit).
+            const gx = goal.x - position.x;
+            const gz = goal.z - position.z;
+            if (count === 1) {
+                if (this._routeLeg(agent, position.x, position.z, goal.x, goal.z, true)) return this._routeN;
+            } else if (gx * gx + gz * gz <= GRID_CHASE.range * GRID_CHASE.range && this._routeLeg(agent, position.x, position.z, goal.x, goal.z)) {
+                let direct = 0;
+                let px = position.x;
+                let pz = position.z;
+                for (let i = 0; i < this._routeN; i += 1) {
+                    direct += Math.hypot(this._routeX[i] - px, this._routeZ[i] - pz);
+                    px = this._routeX[i];
+                    pz = this._routeZ[i];
+                }
+                let along = Math.sqrt(dx0 * dx0 + dz0 * dz0);
+                for (let i = 1; i < count; i += 1) along += Math.hypot(graph.x[path[i]] - graph.x[path[i - 1]], graph.z[path[i]] - graph.z[path[i - 1]]);
+                along += Math.hypot(goal.x - graph.x[path[count - 1]], goal.z - graph.z[path[count - 1]]);
+                // `along` is a lower bound (its last metres are a straight line that may be blocked)
+                if (direct <= GRID_CHASE.detourRatio * along + GRID_CHASE.detourSlack / 2) return this._routeN;
+            }
+            this._routeN = 0;
+            this._routeGrid = false;
+        }
+        if (dx0 * dx0 + dz0 * dz0 > 0.09 && !this.losGrid.thickClear(position.x, position.z, x0, z0, r)) {
+            if (count > 1 && this.losGrid.thickClear(position.x, position.z, graph.x[path[1]], graph.z[path[1]], r)) {
+                from = 1; // the own node lies behind something, the next one is in a clear line
+            } else if (this._routeLeg(agent, position.x, position.z, x0, z0)) {
+                from = 1;
+            } else {
+                this._routeN = 0;
+            }
+        }
+        for (let i = from; i < count; i += 1) this._routePush(graph.x[path[i]], graph.z[path[i]]);
+        if (goal) {
+            const last = path[count - 1];
+            const lx = graph.x[last];
+            const lz = graph.z[last];
+            const ex = goal.x - lx;
+            const ez = goal.z - lz;
+            // the exact goal point behind the last node; when a prop blocks the last metres and
+            // the grid finds no way, the route ends at the node
+            if (ex * ex + ez * ez > 0.25) this._routeLeg(agent, lx, lz, goal.x, goal.z, true);
+        }
+        return this._routeN;
+    }
+
+    /**
+     * MOVE.FLOW: straight at the player when the way is clear; near the player around the
+     * props on the walk grid (hotfix AI-2: a shelf between them used to pin the chaser at the
+     * graph node behind it); else the flow field's next hops. A body that cannot reach the
+     * player's node at all (a boss and a 2 m door) walks to the nearest node it can (AI-3).
+     */
     _followFlow(agent, dt, speed) {
         const position = agent.group.position;
         const player = this.player;
         const dx = player.x - position.x;
         const dz = player.z - position.z;
         const distance = Math.sqrt(dx * dx + dz * dz);
-        if (distance < DIRECT_CHASE_RANGE && this.losGrid.thickClear(position.x, position.z, player.x, player.z, agent.radius * MOVE_RADIUS_RATIO)) {
+        const r = agent.radius * MOVE_RADIUS_RATIO;
+        if (distance < DIRECT_CHASE_RANGE && this.losGrid.thickClear(position.x, position.z, player.x, player.z, r)) {
+            agent.flowGrid = false;
+            agent.approachNode = -1;
+            if (agent.offMode !== OFF.NONE) this._leaveOffGraph(agent);
             this._steerOut.x = player.x;
             this._steerOut.z = player.z;
             this._steerOut.speedScale = 1;
@@ -1470,29 +1840,369 @@ export class EnemyManagerV7 extends LegacyEnemyManager {
         }
         const follower = agent.follower;
         agent.flowAge += dt;
+        const flowReady = agent.navNode >= 0 && this.paths.flowSource(agent.navClass) === player.node;
+        const flowDistance = flowReady ? this.paths.flowDistance(agent.navClass, agent.navNode) : NaN;
+        if (agent.navNode >= 0 && (flowReady ? !Number.isFinite(flowDistance) : agent.offMode !== OFF.NONE)) {
+            // No way along the graph of this body from its node to the player's node (a 2 m
+            // door, a locked arena, or floor the graph does not know for this body): the walk
+            // grid decides. A plan in progress is kept while the flow field catches up.
+            agent.flowGrid = false;
+            return this._followOffGraph(agent, dt, speed, distance);
+        }
+        agent.approachNode = -1;
+        if (agent.offMode !== OFF.NONE) this._leaveOffGraph(agent);
+        // Close by with a prop in the line: the whole way on the walk grid. When the graph's way
+        // is about as short as the straight line allows (same room, a shelf in between) the
+        // grid is asked first and may answer with the nearest reachable spot. When the graph's
+        // way is long, the grid is still asked (the graph is sparse in a room: its way round a
+        // row of cryo pods led out through the corridor, and a hunter that saw the player ran
+        // that way, lost sight, came back by the short way, saw it again … for good), but only
+        // a whole route no longer than the graph's counts.
+        if (this.gridPath && distance < GRID_CHASE.range) {
+            const graphWay = flowReady ? flowDistance + agent.distToNode : Infinity;
+            const graphShort = !flowReady || graphWay <= GRID_CHASE.detourRatio * distance + GRID_CHASE.detourSlack;
+            const gx = player.x - agent.flowGoalX;
+            const gz = player.z - agent.flowGoalZ;
+            const moved = gx * gx + gz * gz > GRID_CHASE.moved * GRID_CHASE.moved;
+            // a partial plan walked to its end: the body is as close as it gets, hold there
+            const holding = agent.flowGrid && agent.flowPartial && follower.done;
+            const stale = !agent.flowGrid || follower.count === 0 || moved
+                || (holding ? agent.flowAge >= GRID_CHASE.hold : follower.done || agent.flowAge >= GRID_CHASE.refresh);
+            if (stale && this.clock >= agent.gridRetryAt && (!agent.flowGrid || agent.flowAge >= 0.15)) {
+                this._routeN = 0;
+                this._routeGrid = false;
+                let found = this._routeLeg(agent, position.x, position.z, player.x, player.z, graphShort);
+                let rejected = false;
+                if (found && !graphShort) {
+                    // not longer than the graph's way (a route in use keeps a margin: no flipping)
+                    let length = 0;
+                    let px = position.x;
+                    let pz = position.z;
+                    for (let i = 0; i < this._routeN; i += 1) {
+                        length += Math.hypot(this._routeX[i] - px, this._routeZ[i] - pz);
+                        px = this._routeX[i];
+                        pz = this._routeZ[i];
+                    }
+                    if (length > graphWay + (agent.flowGrid ? GRID_CHASE.keepSlack : 0)) {
+                        found = false;
+                        rejected = true;
+                    }
+                }
+                if (found) {
+                    follower.setPoints(this._routeX, this._routeZ, this._routeN);
+                    this._gridRoute(follower);
+                    agent.flowGrid = true;
+                    agent.flowPartial = this._routePartial;
+                    agent.flowGoalX = player.x;
+                    agent.flowGoalZ = player.z;
+                    agent.flowAge = 0;
+                    agent.flowNode = -1;
+                } else if (holding) {
+                    agent.flowAge = 0; // nothing closer: keep holding
+                } else if (rejected || !agent.flowGrid || follower.count === 0 || follower.done) {
+                    // the graph's way it is; the grid is asked again later
+                    agent.flowGrid = false;
+                    agent.gridRetryAt = this.clock + (graphShort ? GRID_CHASE.retry : GRID_CHASE.farRetry);
+                }
+            }
+            if (agent.flowGrid && follower.count > 0) {
+                const out = follower.steer(position.x, position.z, Math.max(speed, 0.1), agent.locoProfile.decel, this._steerOut);
+                if (!out.done) return true;
+                if (agent.flowPartial) return false;
+                agent.flowGrid = false;
+            }
+        } else {
+            agent.flowGrid = false;
+        }
         if (agent.flowNode !== agent.navNode || agent.flowAge >= FLOW_REFRESH || follower.count === 0) {
             agent.flowNode = agent.navNode;
             agent.flowAge = 0;
-            if (agent.navNode < 0 || this.paths.flowSource(agent.navClass) !== player.node) {
+            if (!flowReady) {
                 this._steerOut.x = player.x;
                 this._steerOut.z = player.z;
                 this._steerOut.speedScale = 1;
                 return true;
             }
-            if (!Number.isFinite(this.paths.flowDistance(agent.navClass, agent.navNode))) {
-                // the player is out of reach for this body (2 m door, locked arena): hold, do not push
-                follower.count = 0;
-                return false;
-            }
             follower.fillFromFlow(this.graph, this.paths, agent.navClass, agent.navNode, 3);
+            const next = follower.count > 1 && this.losGrid.thickClear(position.x, position.z, follower.xs[1], follower.zs[1], r);
+            if (follower.count > 0 && !next) {
+                const own = this.losGrid.thickClear(position.x, position.z, follower.xs[0], follower.zs[0], r);
+                // The own node (first waypoint) behind a prop and the next one too: the leg to it on
+                // the grid. Or the own node in a straight walk, but not the next hop, and the edge
+                // between the two is no straight walk for this body either (a door node and the
+                // corridor node round its jamb: the edge has the door's width, and the mutant
+                // pressed into the jamb, was sent back to its node by every refresh, pressed
+                // again … 29 m from the player for good): the leg to the next hop on the grid.
+                const hop = !own ? 0
+                    : follower.count > 1 && !this.losGrid.thickClear(follower.xs[0], follower.zs[0], follower.xs[1], follower.zs[1], r) ? 1
+                    : -1;
+                if (hop >= 0) {
+                    this._routeN = 0;
+                    this._routeGrid = false;
+                    if (this._routeLeg(agent, position.x, position.z, follower.xs[hop], follower.zs[hop])) {
+                        for (let i = hop + 1; i < follower.count; i += 1) this._routePush(follower.xs[i], follower.zs[i]);
+                        follower.setPoints(this._routeX, this._routeZ, this._routeN);
+                        if (this._routeGrid) this._gridRoute(follower);
+                    }
+                }
+            }
             follower.appendPoint(player.x, player.z);
             follower.needsRepull = true;
         }
         if (follower.repullDue(dt, 0.3) && this.scheduler.takeRay()) {
-            follower.repull(position.x, position.z, agent.radius * MOVE_RADIUS_RATIO, this._thickClear, 3);
+            follower.repull(position.x, position.z, r, this._thickClear, 3);
         }
         const out = follower.steer(position.x, position.z, Math.max(speed, 0.1), agent.locoProfile.decel, this._steerOut);
         return !out.done;
+    }
+
+    /** Back on the graph (or in a straight line to the player): the off-graph plan is over. */
+    _leaveOffGraph(agent) {
+        agent.offMode = OFF.NONE;
+        agent.offHeld = false;
+        agent.approachNode = -1;
+        agent.approachAt = 0;
+        agent.flowNode = -1; // the follower holds a walk-grid route: fill it from the flow field again
+        agent.flowAge = Infinity;
+    }
+
+    /**
+     * Components of the graph a body of the size class walks (edges wide enough, no ducts,
+     * locked doors closed): labels.comp[node] = component index. One breadth-first pass over
+     * the graph, kept until the graph changes (a door locks or unlocks).
+     */
+    _classLabels(navClass) {
+        const graph = this.graph;
+        let labels = this._labels[navClass];
+        if (!labels) {
+            labels = { version: -1, comp: new Int32Array(graph.N), count: 0, minD: new Float32Array(64) };
+            this._labels[navClass] = labels;
+        }
+        if (labels.version === graph.navVersion) return labels;
+        labels.version = graph.navVersion;
+        const comp = labels.comp;
+        comp.fill(-1);
+        const queue = this._labelQueue ??= new Int32Array(graph.N);
+        let count = 0;
+        for (let s = 0; s < graph.N; s += 1) {
+            if (comp[s] >= 0) continue;
+            comp[s] = count;
+            let head = 0;
+            let tail = 0;
+            queue[tail++] = s;
+            while (head < tail) {
+                const u = queue[head++];
+                for (let k = graph.off[u]; k < graph.off[u + 1]; k += 1) {
+                    const v = graph.to[k];
+                    if (comp[v] >= 0 || graph.walkCost(k, navClass, false) === Infinity) continue;
+                    comp[v] = count;
+                    queue[tail++] = v;
+                }
+            }
+            count += 1;
+        }
+        labels.count = count;
+        if (labels.minD.length < count) labels.minD = new Float32Array(count);
+        return labels;
+    }
+
+    /**
+     * Plans the way of a body that has no graph path to the player (OFF_GRAPH above): one
+     * flood of the walk grid around the body (a second one with the exact body test when the
+     * clearance field finds nothing: gaps of 1–2.5 m between props), then the choice
+     * GRID → EXIT → NODE → PARTIAL → hold. Costs one A* unit of the frame (the caller took it).
+     */
+    _planOffGraph(agent, distance) {
+        const planner = this.gridPath;
+        const graph = this.graph;
+        const player = this.player;
+        const position = agent.group.position;
+        const follower = agent.follower;
+        const r = agent.radius * MOVE_RADIUS_RATIO;
+        const navClass = agent.navClass;
+        // What it was doing for the same player node. "As close as it gets" is walked in one
+        // order and held: NODE (along the graph to the node nearest to the player), then
+        // PARTIAL (over the floor, a little closer), then it stands. A body that re-chose
+        // between the two every second paced to and fro in front of a room it does not fit into.
+        const samePlayer = agent.approachFor === player.node;
+        const held = samePlayer && agent.offHeld;
+        const keepPartial = samePlayer && agent.offMode === OFF.PARTIAL && follower.count > 0 && !follower.done && agent.speed > 0.2;
+        agent.approachAt = this.clock + OFF_GRAPH.replan;
+        agent.approachFor = player.node;
+        agent.flowGoalX = player.x;
+        agent.flowGoalZ = player.z;
+        agent.flowAge = 0;
+        agent.approachNode = -1;
+        // How near every node is to the player: the walk of a small body from the player's node
+        // (one Dijkstra of the frame budget). The straight line called a corridor node behind
+        // the wall "6 m away" and sent the boss there, although the nodes of its graph inside
+        // the player's room, 9 m away, were the ones a way over the floor starts from. Without
+        // budget, or for a node no walk leads to: the straight line (plus a detour's worth).
+        let walk = null;
+        if (player.node >= 0 && this.scheduler.takeDijkstra()) {
+            walk = this._walkSearch ??= graph.createSearchState();
+            this._walkOpts ??= { sizeClass: 0, canVent: false };
+            graph.dijkstraBounded(player.node, Infinity, this._walkOpts, walk);
+        }
+        // … and how close every component of this body's graph gets by that measure
+        const labels = this._classLabels(navClass);
+        const comp = labels.comp;
+        const minD = labels.minD;
+        for (let c = 0; c < labels.count; c += 1) minD[c] = Infinity;
+        const own = comp[agent.navNode];
+        let ownBest = -1;
+        let selfD = distance;
+        for (let v = 0; v < graph.N; v += 1) {
+            if (graph.kind[v] === NODE_KIND.VENT) continue;
+            const ex = graph.x[v] - player.x;
+            const ez = graph.z[v] - player.z;
+            let d = Math.sqrt(ex * ex + ez * ez);
+            if (walk !== null) d = walk.reached(v) ? walk.dist(v) : d + OFF_GRAPH.unwalked;
+            if (v === agent.navNode) selfD = d;
+            const c = comp[v];
+            if (d < minD[c]) {
+                minD[c] = d;
+                if (c === own) ownBest = v;
+            }
+        }
+        const ownD = minD[own];
+        const reference = Math.min(selfD, ownD);
+        let mode = OFF.NONE;
+        let reachedAny = false;
+        if (planner) {
+            for (let pass = 0; pass < 2 && mode === OFF.NONE; pass += 1) {
+                let exact = null;
+                if (pass === 1) {
+                    // the real body against the real colliders (gaps the 0.5 m cells do not show)
+                    this._exactR = r;
+                    this._exact.key = Math.round(r * 1000) + (this.collision.version ?? 0) * 100000;
+                    exact = this._exact;
+                }
+                if (planner.flood(position.x, position.z, r, OFF_GRAPH.range, exact) === 0) continue;
+                reachedAny = true;
+                // 1. the whole way to the player
+                if (distance < OFF_GRAPH.range) {
+                    const goal = planner.snap(player.x, player.z);
+                    if (goal >= 0 && planner.reached(goal) && planner.traceTo(goal, position.x, position.z, player.x, player.z) > 0) {
+                        mode = OFF.GRID;
+                        break;
+                    }
+                }
+                // 2. a node the graph leads on from: towards the player (finite flow distance),
+                //    else of a component that gets closer to the player than this one and the body
+                let best = -1;
+                let bestScore = Infinity;
+                for (let v = 0; v < graph.N; v += 1) {
+                    const c = comp[v];
+                    if (c === own || graph.kind[v] === NODE_KIND.VENT) continue;
+                    let score = this.paths.flowDistance(navClass, v);
+                    if (!(score < Infinity)) {
+                        if (!(minD[c] < reference - OFF_GRAPH.exitGain)) continue;
+                        score = 1e5 + minD[c] * 8;
+                    }
+                    const dx = graph.x[v] - position.x;
+                    const dz = graph.z[v] - position.z;
+                    score += Math.sqrt(dx * dx + dz * dz);
+                    if (score >= bestScore || !planner.reached(planner.cellOf(graph.x[v], graph.z[v]))) continue;
+                    bestScore = score;
+                    best = v;
+                }
+                if (best >= 0 && planner.traceTo(planner.cellOf(graph.x[best], graph.z[best]), position.x, position.z, graph.x[best], graph.z[best]) > 0) {
+                    mode = OFF.EXIT;
+                }
+            }
+            if (mode === OFF.NONE) {
+                // 3./4. as close as it gets: along the graph of the own component, or over the
+                //       floor the body reaches (the last flood is the most generous one)
+                const cell = reachedAny ? planner.nearestReached(player.x, player.z) : -1;
+                const partialD = cell >= 0 ? planner.nearestDist : Infinity;
+                const partial = partialD <= distance - GRID_PATH.partialGain;
+                if (keepPartial) {
+                    agent.offMode = OFF.PARTIAL; // the route in the follower goes on
+                    this.stats.offGraphPlans += 1;
+                    return;
+                }
+                if (!held && ownBest >= 0 && ownD < selfD - OFF_GRAPH.nodeGain) {
+                    mode = OFF.NODE;
+                    agent.approachNode = ownBest;
+                } else if (partial && planner.traceTo(cell, position.x, position.z) > 0) {
+                    mode = OFF.PARTIAL;
+                }
+            }
+            if (mode === OFF.GRID || mode === OFF.EXIT || mode === OFF.PARTIAL) {
+                follower.setPoints(planner.xs, planner.zs, planner.count);
+                this._gridRoute(follower);
+                this.stats.gridLegs += 1;
+            }
+        } else if (!held && ownBest >= 0 && ownD < selfD - OFF_GRAPH.nodeGain) {
+            mode = OFF.NODE;
+            agent.approachNode = ownBest;
+        }
+        agent.offMode = mode;
+        // at the nearest node (or past it on the floor): no way back to the node for this player node
+        agent.offHeld = mode === OFF.PARTIAL || mode === OFF.NONE;
+        this.stats.offGraphPlans += 1;
+    }
+
+    /**
+     * MOVE.FLOW without a graph path to the player (hotfix AI-3): follows the off-graph plan
+     * and renews it when it is used up, when the player moved, or once a second. A boss that
+     * a direct chase led onto floor outside its graph, or whose player stands on such floor,
+     * used to wait at its own node for good.
+     */
+    _followOffGraph(agent, dt, speed, distance) {
+        const follower = agent.follower;
+        const player = this.player;
+        const position = agent.group.position;
+        const mode = agent.offMode;
+        let due = this.clock >= agent.approachAt;
+        if (!due && agent.flowAge >= OFF_GRAPH.minGap) {
+            if (mode === OFF.GRID) {
+                // the player moved on (a route walked to its end follows every step)
+                const gx = player.x - agent.flowGoalX;
+                const gz = player.z - agent.flowGoalZ;
+                const moved = follower.done ? 0.2 : OFF_GRAPH.moved;
+                due = gx * gx + gz * gz > moved * moved;
+            } else if (mode === OFF.EXIT) {
+                due = follower.done;
+            } else {
+                due = agent.approachFor !== player.node && agent.flowAge >= 2 * OFF_GRAPH.minGap;
+            }
+        }
+        if (due && this.scheduler.takeAstar()) this._planOffGraph(agent, distance);
+        switch (agent.offMode) {
+            case OFF.GRID:
+            case OFF.EXIT:
+            case OFF.PARTIAL: {
+                if (follower.count === 0) return false;
+                const out = follower.steer(position.x, position.z, Math.max(speed, 0.1), agent.locoProfile.decel, this._steerOut);
+                return !out.done; // a PARTIAL route walked to its end: as close as it gets, hold
+            }
+            case OFF.NODE:
+                return this._followNode(agent, dt, speed, agent.approachNode);
+            default:
+                return false;
+        }
+    }
+
+    /** Walks the graph to `node` with the path follower (the intent's goal stays the player). */
+    _followNode(agent, dt, speed, node) {
+        if (node < 0) return false;
+        const graph = this.graph;
+        const position = agent.group.position;
+        const ax = graph.x[node] - position.x;
+        const az = graph.z[node] - position.z;
+        if (node === agent.navNode && ax * ax + az * az < 1) return false; // there: hold
+        const intent = agent.intent;
+        const goalNode = intent.goalNode;
+        const goalValid = intent.goal.valid;
+        intent.goalNode = node;
+        intent.goal.valid = false;
+        intent.route = null;
+        const moving = this._followPath(agent, dt, speed);
+        intent.goalNode = goalNode;
+        intent.goal.valid = goalValid;
+        return moving;
     }
 
     _applyHeading(agent) {
@@ -1500,23 +2210,20 @@ export class EnemyManagerV7 extends LegacyEnemyManager {
         agent.group.rotation.y = agent.heading;
     }
 
-    /** Boss jump arcs (visual), queen summons (legacy rules). */
+    /**
+     * Ground height of every walking agent and the queen's summons (legacy rules).
+     * Bosses walk on the floor like everybody else (hotfix AI-1): the legacy "jumper" hop
+     * clamped its sine to floor + radius, so an engaged boss hung one body radius in the air
+     * (1.35–2 m, the player's head height) for up to 2.5 s at a time. The only arcs left
+     * are the telegraphed attacks that own the height while agent.airborne (combat._leap).
+     */
     _bossExtras(agent, delta, passive) {
         const definition = agent.definition;
         const position = agent.group.position;
         // a pounce in flight owns the height (combat._leap)
         if (agent.airborne) return;
-        const floorY = bossGroundY(agent.radius, this.world.floorY ?? 0);
+        position.y = bossGroundY(agent.radius, this.world.floorY ?? 0);
         const engaged = agent.aiState === AI_STATES.CHASE || agent.aiState === AI_STATES.ATTACK;
-        if (definition.jumper) {
-            if (agent.jumpTimer < 0) agent.jumpTimer = 2.4 + agent.rng.float() * 2;
-            const jumping = engaged && !passive && agent.jumpTimer > 1.9;
-            position.y = jumping
-                ? clampBossJumpY(floorY, agent.jumpTimer - 1.9, 1.1, floorY, agent.ceilY ?? this.world.ceilingY ?? 6.85, agent.radius)
-                : floorY;
-        } else {
-            position.y = floorY;
-        }
         if (definition.summons && engaged && !passive && agent.summonsLeft > 0) {
             agent.summonTimer -= delta;
             if (agent.summonTimer <= 0 && this._countForClear() < 12) {
@@ -1606,17 +2313,14 @@ export class EnemyManagerV7 extends LegacyEnemyManager {
     /** Rig input of one agent (contact planes, airborne, look, breathing, poses). */
     _fillDrive(agent) {
         const drive = this.drive;
-        const definition = agent.definition;
-        const position = agent.group.position;
-        const floorY = this.world.floorY ?? 0;
-        drive.floorY = floorY;
+        drive.floorY = this.world.floorY ?? 0;
         drive.ceilingY = Number.isFinite(agent.ceilY) ? agent.ceilY : this.world.ceilingY ?? 6.85;
         if (agent.inVent) {
             drive.airborne = true; // climbing into / dropping out of a grate: legs folded
         } else if (agent.legacyStalker) {
             drive.airborne = agent.stalkerState === STALKER_STATES.JUMP || agent.stalkerState === STALKER_STATES.RETURN;
         } else {
-            drive.airborne = agent.airborne || (Boolean(definition.jumper) && position.y > bossGroundY(agent.radius, floorY) + 0.15);
+            drive.airborne = agent.airborne; // only a telegraphed leap lifts a walking agent (AI-1)
         }
         const tier = agent.tier ?? 0;
         drive.full = tier <= 1;
@@ -1696,7 +2400,11 @@ export class EnemyManagerV7 extends LegacyEnemyManager {
         agent.heading = agent.group.rotation.y;
         agent.loco.x = position.x;
         agent.loco.z = position.z;
-        if (agent.stalkerState === STALKER_STATES.WARNING || agent.stalkerState === STALKER_STATES.JUMP) this._noteContact();
+        if (agent.stalkerState === STALKER_STATES.WARNING || agent.stalkerState === STALKER_STATES.JUMP) {
+            this._noteContact();
+            // the mother of the stalkers starts her fight with the first leap (hotfix AI-3)
+            if (agent.definition.boss) agent.relentless = true;
+        }
     }
 
     // ------------------------------------------------------------ ceiling stalkers in hunt mode (GAME-3)
@@ -1794,7 +2502,10 @@ export class EnemyManagerV7 extends LegacyEnemyManager {
             if (agent.hp < this._hpBefore[i] - 1e-6) {
                 this._noteContact();
                 if (!agent.legacyStalker && !agent.dead) this.brain.onDamaged(agent, this.player.x, this.player.z, ctx);
-                if (agent.legacyStalker) agent.alertTimer = PERCEPTION.soundAlertDuration;
+                if (agent.legacyStalker) {
+                    agent.alertTimer = PERCEPTION.soundAlertDuration;
+                    if (agent.definition.boss && !agent.dead) agent.relentless = true;
+                }
             }
         }
     }
@@ -2592,9 +3303,9 @@ export class EnemyManagerV7 extends LegacyEnemyManager {
     /** Graph distance (m) between two points for the test API (A* on the AI graph, class 0). */
     pathDistance(ax, az, bx, bz) {
         const graph = this.graph;
-        const a = graph.nearestNode(ax, az);
+        const a = graph.nodeAt(ax, az);
         const da = graph.lastNearestDist;
-        const b = graph.nearestNode(bx, bz);
+        const b = graph.nodeAt(bx, bz);
         const db = graph.lastNearestDist;
         if (a < 0 || b < 0) return Infinity;
         if (a === b) return Math.hypot(bx - ax, bz - az);
@@ -2602,16 +3313,21 @@ export class EnemyManagerV7 extends LegacyEnemyManager {
         return length > 0 ? graph.lastPathCost + da + db : Infinity;
     }
 
-    /** Sound distance along the graph (what hearing uses) from a source to a listener point. */
+    /**
+     * Sound distance from a source to a listener point as the hearing measures it: along the
+     * graph, or the straight line when both stand in one space with no wall between
+     * (hotfix AI-2: props do not stop sound). Test API and probes.
+     */
     soundDistance(sx, sz, lx, lz) {
         const graph = this.graph;
         const state = graph.createSearchState();
-        const source = graph.nearestNode(sx, sz);
-        if (source < 0) return Infinity;
+        const straight = this._sameSpace(sx, sz, lx, lz) ? Math.hypot(lx - sx, lz - sz) : Infinity;
+        const source = graph.nodeAt(sx, sz);
+        if (source < 0) return straight;
         graph.dijkstraBounded([source, graph.lastNearestDist], Infinity, SOUND_SEARCH, state);
-        const listener = graph.nearestNode(lx, lz);
-        if (listener < 0 || !state.reached(listener)) return Infinity;
-        return state.dist(listener) + graph.lastNearestDist;
+        const listener = graph.nodeAt(lx, lz);
+        if (listener < 0 || !state.reached(listener)) return straight;
+        return Math.min(straight, state.dist(listener) + graph.lastNearestDist);
     }
 
     dispose() {

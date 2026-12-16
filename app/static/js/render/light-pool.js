@@ -20,6 +20,15 @@ import { MAX_LIGHTS_PER_FRAGMENT, lightBudgetFor } from "../config/render-budget
  *   - light.layers.enableAll()               (04 R-A8)
  *   - attachTransientAt(position, request)   stationary flash (explosions, impacts)
  *   - isTransientLit(handle), stats().transientBindings, kind = "fixed"
+ *   - REN-1 (hotfix v7.1): anchors are scored with a look-ahead of the viewer's movement,
+ *     lit slots move to new anchors one group at a time (LIGHT_POOL_TUNING.switchGroup) and
+ *     the assignment runs at once when a lit anchor's room leaves the room filter; lookAhead()
+ *   - REN-1 (second pass): setFocus(roomId, entries) → key lights. The fixture that gives the
+ *     most light in the viewer's room, and in the room behind a door the viewer walks to or
+ *     looks through, always holds a slot, and gets it fast (keyFadeOutS), so a room is lit
+ *     before the viewer steps into it; getKeyAnchorIds(), focusState()
+ *   - REN-1 (second pass): a faulty fixture never takes the whole picture with it. Its light
+ *     dips only as far as the other lit slots can carry the view (flickerKeepShare); flickerFloor
  *
  * Transient lights are *bindings* (A1): attachTransient(object, request) says "this object
  * emits this light" until detach(object) or the end of `life`. The binding holds one of the
@@ -72,7 +81,88 @@ export const LIGHT_POOL_TUNING = Object.freeze({
     transientReleaseMarginM: 12, // … and a lit one farther than range + this releases its slot
     takeoverRatio: 0.7,         // a waiting binding takes a same-priority slot when ≤ 70 % of
     takeoverMinM: 3,            // the holder's distance and at least 3 m closer (never slot 0)
+    // REN-1 (hotfix v7.1): the anchors lead a moving viewer. Anchors are scored from the
+    // viewer's position and from where the viewer will be in lookAheadS (at most
+    // lookAheadMaxM ahead); while moving, anchors that are only near the present position
+    // count as up to lookAheadBiasM farther. A slot moves to a new anchor through zero
+    // (fade out, jump, fade in: ≈ 0.4 s plus the assignment interval), so with a score from
+    // the present position alone the lights of a room came on up to 0.65 s after the player
+    // had run into it, while the lights behind were already fading: the picture sank by
+    // half at the doors ("all lights go out at once").
+    lookAheadS: 0.55,
+    lookAheadMaxM: 4.5,
+    lookAheadBiasM: 1.5,
+    velocityTauS: 0.12,         // smoothing of the viewer's velocity
+    teleportM: 2.5,             // a larger jump in one update is not movement (new sector, tests)
+    // REN-1: lit slots that may fade out for a move to another anchor at the same time:
+    // one per `switchGroup` static slots (high 6 → 2, low 3 → 1). When the viewer changed
+    // rooms, most slots moved at once and the sum of the static lights fell to a third for
+    // ≈ 0.3 s. The others stay lit on their old anchor until their turn; the nearest new
+    // anchor goes first. Second pass: a slot counts as away until its new anchor is
+    // transitSettledFade faded in (see _startSwitches).
+    switchGroup: 3,
+    transitSettledFade: 0.75,
+    // REN-1, second pass (the verification still found rooms that were dark for 0.2–0.5 s after
+    // the player had walked in). Key lights: the roomKeys fixtures that give the most light
+    // (see keySoftM) in the viewer's room and the best one of each "entry" room hold slots
+    // ahead of every other anchor: the main lights of the room the viewer is in, then the
+    // main light of the room the viewer is about to enter, then the accents (emergency lamps
+    // with their 3 m bonus) and whatever else is near. An entry is a door of the viewer's room within entryRadiusM that the
+    // viewer walks towards (speed ≥ entryMinSpeed m/s, cosine to the door ≥ entryTowardCos); it
+    // stays one while the viewer stands in front of the open door and does not walk away
+    // (cosine > entryAwayCos): the room behind it is about to be entered. One entry per
+    // entryPerSlots static slots (high 2, low 1), the one nearest to the look-ahead point first.
+    // Before, a slot went to the nearest anchors only:
+    // on low the weak emergency lamp of the next room (3 m bonus) took the one slot that moved
+    // in time and the ceiling fixture came on 0.3 s after the player was inside.
+    roomKeys: 2,
+    entryRadiusM: 7,
+    entryMinSpeed: 1,
+    entryTowardCos: 0.3,
+    entryAwayCos: -0.2,
+    entryPerSlots: 3,
+    entryCapacity: 8,           // entries kept per setFocus call
+    keyHysteresis: 1.25,        // the key light of a room changes when another gives 25 % more
+    // Key light = the most power / (distance² + keySoftM²) inside the fixture's range: the
+    // fixture that lights the room around the viewer, not the weak lamp the viewer happens to
+    // stand under (an emergency lamp 1 m away gives the eye more than the ceiling fixture 5 m
+    // away, but the room is lit by the latter).
+    keySoftM: 4,
+    keyMinLight: 0.005,         // below this there is no key light (a far console)
+    keyNearM: 1.5,              // light at the viewer: distances below this count as this
+    entryDepthM: 2,             // the key light of an entry room is the best this far behind its door
+    viewerEyeM: 1.6,            // eye height the light at the viewer is estimated for
+    // A slot that makes room for a key light fades out in keyFadeOutS instead of fadeS and does
+    // not wait for its group's turn (one slot always stays settled): key light lit ≈ 0.28 s
+    // after it was asked for (2 m of running; doors open at 2.2–2.6 m). The same fade-out for
+    // a slot whose anchor the viewer no longer sees (its room left the room filter).
+    keyFadeOutS: 0.08,
+    // REN-1, second pass: "the screen blinks to black now and then, as if all lights went out
+    // at once". A faulty fixture goes to zero for 83–250 ms (visuals/flicker.js). Where it is
+    // the only lit fixture (small rooms, dark sectors, low: three slots) the whole picture went
+    // black with it. Its light now dips only so far that the lit slots together keep
+    // flickerKeepShare of the light they give at the viewer: a faulty fixture among steady ones
+    // still goes fully dark (share ≤ 1 − keep), the only fixture of a room dips to keep. The
+    // lens, the light cone and the buzz keep the full pattern (visuals/*), so the fixture still
+    // reads as broken. Steady = flicker "none"; slow pulses (pulse, alarm) count softFlickerShare.
+    // A steady fixture of another room than the viewer's counts otherRoomShare (it lights its
+    // own room first: in a doorway the lamp of the room behind does not carry the view ahead).
+    // The floor rises fast and falls slowly: on the way from a steadily lit place into a room
+    // with faulty fixtures only it is there before the next outage.
+    flickerKeepShare: 0.72,
+    flickerFloorRateUp: 30,     // 1/s
+    flickerFloorRateDown: 4,    // 1/s
+    softFlickerShare: 0.5,
+    otherRoomShare: 0.35,
 });
+
+/** Score of a key light (REN-1): ahead of every distance score, in order of reservation. */
+const KEY_SCORE = -1e6;
+
+/** Flicker kinds with hard drops to zero: their light gets the floor (REN-1). */
+function isHardFlicker(kind) {
+    return kind === "faulty" || kind === "strobe";
+}
 
 const TWO_PI = Math.PI * 2;
 const NO_ANCHOR = -1;
@@ -347,11 +437,46 @@ export class FixedLightPool {
         this._flickerFactor = typeof options.flickerFactor === "function" ? options.flickerFactor : flicker;
         this._anchorPhase = typeof options.anchorPhase === "function" ? options.anchorPhase : anchorPhase;
         this._roomFilter = null;
+        this._filterSize = -1;
         this._anchors = [];
         this._anchorCount = 0;
         this._assignTimer = LIGHT_POOL_TUNING.assignIntervalS;
         this._viewerX = 0;
         this._viewerZ = 0;
+        // REN-1: smoothed velocity of the viewer and the look-ahead point derived from it.
+        this._viewerSeen = false;
+        this._velocityX = 0;
+        this._velocityZ = 0;
+        this._aheadX = 0;
+        this._aheadZ = 0;
+        this._aheadShare = 0; // 0 = standing, 1 = look-ahead at lookAheadMaxM
+        // REN-1 (second pass): focus = the viewer's room and the doors near the viewer (setFocus),
+        // the entries chosen from them, and the key lights reserved at the last assignment.
+        const entryCapacity = LIGHT_POOL_TUNING.entryCapacity;
+        this._focusRoom = null;
+        this._entryRoom = new Array(entryCapacity).fill(null);
+        this._entryX = new Float64Array(entryCapacity);
+        this._entryZ = new Float64Array(entryCapacity);
+        this._entryOpen = new Uint8Array(entryCapacity);
+        this._entryCount = 0;
+        const maxEntries = Math.max(1, Math.floor(budget.pointStatic / LIGHT_POOL_TUNING.entryPerSlots));
+        this._chosenRoom = new Array(maxEntries).fill(null);
+        this._chosenX = new Float64Array(maxEntries);
+        this._chosenZ = new Float64Array(maxEntries);
+        this._chosenRank = new Float64Array(maxEntries);
+        this._chosenCount = 0;
+        this._lastChosenRoom = new Array(maxEntries).fill(null);
+        this._lastChosenCount = 0;
+        this._lastFocusRoom = null;
+        this._focusChanged = false;
+        // Key lights of the last assignment: [0, roomKeys) the viewer's room, then one per entry.
+        this._roomKeys = Math.max(1, LIGHT_POOL_TUNING.roomKeys | 0);
+        this._keys = new Int32Array(this._roomKeys + maxEntries).fill(NO_ANCHOR);
+        this._keyRoom = new Array(this._roomKeys + maxEntries).fill(null); // room each key was reserved for
+        this._keyCount = 0;
+        /** Floor of the light of faulty fixtures, 0..flickerKeepShare (REN-1). */
+        this.flickerFloor = 0;
+        this._flickerFloorSet = false;
         this.kind = "fixed";
         this._handleCounter = 0;
         this._scratch = new THREE.Vector3();
@@ -440,6 +565,8 @@ export class FixedLightPool {
             anchor: NO_ANCHOR,
             next: NO_ANCHOR,
             fade: 0,
+            // REN-1: true while the slot fades out for a move (see _startSwitches)
+            leaving: false,
             shadow: light.castShadow,
         }));
         this._transientSlots = this.transientLights.map((_, index) => createTransientSlot(index));
@@ -468,6 +595,8 @@ export class FixedLightPool {
         this._currentSlot = new Int32Array(capacity).fill(NO_ANCHOR);
         this._pendingSlot = new Int32Array(capacity).fill(NO_ANCHOR);
         this._phase = new Float32Array(capacity);
+        this._keyFlag = new Uint8Array(capacity);  // 1 = key light of the last assignment
+        this._keyPrev = new Uint8Array(capacity);  // … and of the one before (hysteresis)
     }
 
     /**
@@ -489,6 +618,12 @@ export class FixedLightPool {
         this._anchorCount = list.length;
         this._currentSlot.fill(NO_ANCHOR);
         this._pendingSlot.fill(NO_ANCHOR);
+        this._keyFlag.fill(0);
+        this._keyPrev.fill(0);
+        this._keys.fill(NO_ANCHOR);
+        this._keyRoom.fill(null);
+        this._keyCount = 0;
+        this._flickerFloorSet = false;
         for (let index = 0; index < list.length; index += 1) {
             this._phase[index] = this._anchorPhase(list[index]?.id ?? index);
         }
@@ -497,6 +632,7 @@ export class FixedLightPool {
             slot.anchor = NO_ANCHOR;
             slot.next = NO_ANCHOR;
             slot.fade = 0;
+            slot.leaving = false;
             this.staticLights[slotIndex].intensity = 0;
         }
         this._assignTimer = LIGHT_POOL_TUNING.assignIntervalS;
@@ -525,6 +661,35 @@ export class FixedLightPool {
     get roomFilter() {
         const filter = this._roomFilter;
         return filter && filter.size !== 0 ? filter : null;
+    }
+
+    /**
+     * REN-1 (second pass): where the viewer is and which doors are near (called every frame by
+     * the lighting rig, before update). The pool picks the entries itself (it knows the viewer's
+     * velocity) and keeps a key light lit in the viewer's room and in the rooms behind them.
+     * The values are copied; nothing is allocated. Without a call the pool works by distance only.
+     * @param {string|null} roomId room of the viewer (null = unknown: no key lights)
+     * @param {Array<{roomId:string, x:number, z:number, open:boolean}>} [entries] doors of that
+     *   room that can be walked through (not locked): the room on the other side, the door's
+     *   position and whether its leaves are open at all (an open door keeps its entry while
+     *   the viewer stands in front of it)
+     * @param {number} [count] entries to read (default entries.length, at most entryCapacity)
+     */
+    setFocus(roomId, entries, count) {
+        this._focusRoom = roomId === undefined ? null : roomId;
+        const list = Array.isArray(entries) ? entries : null;
+        const wanted = list ? Math.min(Number.isFinite(count) ? count : list.length, list.length, this._entryRoom.length) : 0;
+        let written = 0;
+        for (let index = 0; index < wanted; index += 1) {
+            const entry = list[index];
+            if (!entry || entry.roomId === null || entry.roomId === undefined || entry.roomId === this._focusRoom) continue;
+            this._entryRoom[written] = entry.roomId;
+            this._entryX[written] = entry.x;
+            this._entryZ[written] = entry.z;
+            this._entryOpen[written] = entry.open ? 1 : 0;
+            written += 1;
+        }
+        this._entryCount = written;
     }
 
     /** Ambient light colour and intensity (uniforms only, may be called every frame). */
@@ -710,11 +875,20 @@ export class FixedLightPool {
             return;
         }
         const step = dt > 0 ? Math.min(dt, 0.5) : 0;
-        if (viewer) {
-            this._viewerX = viewer.x;
-            this._viewerZ = viewer.z;
-        }
+        if (viewer) this._trackViewer(viewer.x, viewer.z, step);
+        this._chooseEntries();
         this._assignTimer += step;
+        // REN-1: a lit anchor whose room left the room filter (the viewer changed rooms) lights
+        // nothing the viewer sees: assign now instead of up to assignIntervalS later. The same
+        // when the viewer's room or the entries changed (a key light may be needed at once).
+        // And when the room filter grew or shrank (a door opened: the rooms behind it are in sight).
+        const filterSize = this._roomFilter ? this._roomFilter.size : -1;
+        const filterChanged = filterSize !== this._filterSize;
+        this._filterSize = filterSize;
+        if (this._assignTimer < LIGHT_POOL_TUNING.assignIntervalS
+            && (this._focusChanged || filterChanged || this._litOutsideFilter())) {
+            this._assignTimer = LIGHT_POOL_TUNING.assignIntervalS;
+        }
         const assignTick = this._assignTimer >= LIGHT_POOL_TUNING.assignIntervalS;
         if (assignTick) {
             this._assignTimer = 0;
@@ -723,6 +897,206 @@ export class FixedLightPool {
         this._updateStaticSlots(step, elapsed || 0);
         this._updateBindings(step);
         if (assignTick) this._rebalanceTransient();
+    }
+
+    /**
+     * REN-1: viewer position, its smoothed velocity and the look-ahead point the anchors are
+     * scored from. A jump (teleport, first update, no time step) stops the look-ahead.
+     */
+    _trackViewer(x, z, step) {
+        const tuning = LIGHT_POOL_TUNING;
+        const dx = x - this._viewerX;
+        const dz = z - this._viewerZ;
+        const moved = Math.sqrt(dx * dx + dz * dz);
+        if (!this._viewerSeen || !(step > 0) || !(moved <= tuning.teleportM)) {
+            this._velocityX = 0;
+            this._velocityZ = 0;
+        } else {
+            const blend = 1 - Math.exp(-step / tuning.velocityTauS);
+            this._velocityX += (dx / step - this._velocityX) * blend;
+            this._velocityZ += (dz / step - this._velocityZ) * blend;
+            // Standing: no residue of the last step (below 0.1 m/s).
+            if (this._velocityX * this._velocityX + this._velocityZ * this._velocityZ < 0.01) {
+                this._velocityX = 0;
+                this._velocityZ = 0;
+            }
+        }
+        this._viewerSeen = true;
+        this._viewerX = x;
+        this._viewerZ = z;
+        let ax = this._velocityX * tuning.lookAheadS;
+        let az = this._velocityZ * tuning.lookAheadS;
+        const length = Math.sqrt(ax * ax + az * az);
+        if (length > tuning.lookAheadMaxM) {
+            ax *= tuning.lookAheadMaxM / length;
+            az *= tuning.lookAheadMaxM / length;
+        }
+        this._aheadX = x + ax;
+        this._aheadZ = z + az;
+        this._aheadShare = tuning.lookAheadMaxM > 0 ? Math.min(1, length / tuning.lookAheadMaxM) : 0;
+    }
+
+    /**
+     * REN-1: true when a slot that holds its anchor (the last assignment left it there) lights
+     * an anchor outside the room filter.
+     */
+    _litOutsideFilter() {
+        const filter = this._roomFilter;
+        if (!filter || filter.size === 0) return false;
+        const slots = this._staticSlots;
+        for (let slotIndex = 0; slotIndex < slots.length; slotIndex += 1) {
+            const slot = slots[slotIndex];
+            // Only a slot the last assignment left on its anchor: one that already has its
+            // orders (it fades out or waits for its turn) needs no new assignment.
+            if (slot.anchor === NO_ANCHOR || slot.leaving || slot.next !== slot.anchor) continue;
+            const anchor = this._anchors[slot.anchor];
+            if (anchor && !filter.has(anchor.roomId)) return true;
+        }
+        return false;
+    }
+
+    /** REN-1: the point the anchors are scored from besides the viewer (test API, debug). */
+    lookAhead(out = {}) {
+        out.x = this._aheadX;
+        out.z = this._aheadZ;
+        out.share = this._aheadShare;
+        return out;
+    }
+
+    /**
+     * REN-1 (second pass): picks the entries (rooms about to be seen) from the doors of
+     * setFocus, the nearest to the look-ahead point first, at most one per entryPerSlots static
+     * slots. An entry that was chosen in the last update keeps its place a little longer
+     * (1 m of radius, 0.2 of the cosine). Sets _focusChanged when the viewer's room or the
+     * chosen rooms differ from the last update. No allocation.
+     */
+    _chooseEntries() {
+        const tuning = LIGHT_POOL_TUNING;
+        const limit = this._chosenRoom.length;
+        const speed = Math.sqrt(this._velocityX * this._velocityX + this._velocityZ * this._velocityZ);
+        const moving = speed >= tuning.entryMinSpeed;
+        let count = 0;
+        for (let index = 0; index < this._entryCount; index += 1) {
+            const roomId = this._entryRoom[index];
+            const dx = this._entryX[index] - this._viewerX;
+            const dz = this._entryZ[index] - this._viewerZ;
+            const distance = Math.sqrt(dx * dx + dz * dz);
+            let held = false;
+            for (let k = 0; k < this._lastChosenCount; k += 1) {
+                if (this._lastChosenRoom[k] === roomId) held = true;
+            }
+            if (distance > tuning.entryRadiusM + (held ? 1 : 0)) continue;
+            // In the doorway itself (< 0.5 m) the direction to the door means nothing.
+            const toward = moving && distance > 0.5 ? (this._velocityX * dx + this._velocityZ * dz) / (speed * distance) : 0;
+            const open = this._entryOpen[index] === 1;
+            const walking = moving && toward >= tuning.entryTowardCos - (held ? 0.2 : 0);
+            // An open door only keeps an entry (the viewer stopped in front of it); it does not
+            // make one: the room behind an open door the viewer just came through, or stands
+            // next to, competes by distance like every visible room.
+            if (!walking && !(held && open && toward > tuning.entryAwayCos)) continue;
+            const ax = this._entryX[index] - this._aheadX;
+            const az = this._entryZ[index] - this._aheadZ;
+            const rank = Math.sqrt(ax * ax + az * az) - (held ? 1 : 0);
+            // One entry per room (two doors into the same room: the better one).
+            let position = -1;
+            for (let k = 0; k < count; k += 1) {
+                if (this._chosenRoom[k] === roomId) position = k;
+            }
+            if (position >= 0) {
+                if (rank >= this._chosenRank[position]) continue;
+                for (let k = position; k < count - 1; k += 1) this._copyChosen(k + 1, k);
+                count -= 1;
+            }
+            if (count === limit && rank >= this._chosenRank[limit - 1]) continue;
+            position = count < limit ? count : limit - 1;
+            while (position > 0 && this._chosenRank[position - 1] > rank) {
+                this._copyChosen(position - 1, position);
+                position -= 1;
+            }
+            this._chosenRoom[position] = roomId;
+            this._chosenX[position] = this._entryX[index];
+            this._chosenZ[position] = this._entryZ[index];
+            this._chosenRank[position] = rank;
+            if (count < limit) count += 1;
+        }
+        for (let k = count; k < limit; k += 1) this._chosenRoom[k] = null;
+        this._chosenCount = count;
+        // Changed against the last update (as sets: the order alone is not a change)?
+        let changed = this._focusRoom !== this._lastFocusRoom || count !== this._lastChosenCount;
+        for (let k = 0; k < count && !changed; k += 1) {
+            let found = false;
+            for (let j = 0; j < this._lastChosenCount; j += 1) {
+                if (this._lastChosenRoom[j] === this._chosenRoom[k]) found = true;
+            }
+            if (!found) changed = true;
+        }
+        this._focusChanged = changed;
+        this._lastFocusRoom = this._focusRoom;
+        this._lastChosenCount = count;
+        for (let k = 0; k < limit; k += 1) this._lastChosenRoom[k] = this._chosenRoom[k];
+    }
+
+    _copyChosen(from, to) {
+        this._chosenRoom[to] = this._chosenRoom[from];
+        this._chosenX[to] = this._chosenX[from];
+        this._chosenZ[to] = this._chosenZ[from];
+        this._chosenRank[to] = this._chosenRank[from];
+    }
+
+    /**
+     * REN-1 (second pass): ids of the key lights of the last assignment: those of the viewer's
+     * room first, then the entry rooms'. For the test API and debug.
+     * @param {string[]} [out]
+     */
+    getKeyAnchorIds(out = []) {
+        out.length = 0;
+        for (let index = 0; index < this._keys.length; index += 1) {
+            if (this._keys[index] !== NO_ANCHOR) out.push(this._anchors[this._keys[index]]?.id ?? null);
+        }
+        return out;
+    }
+
+    /**
+     * REN-1 (second pass): fade level 0..1 of every static slot, in slot order (1 = fully lit
+     * on its anchor, below 1 = fading in or out). For the test API.
+     * @param {number[]} [out]
+     */
+    getSlotFades(out = []) {
+        out.length = this._staticSlots.length;
+        for (let index = 0; index < this._staticSlots.length; index += 1) {
+            const slot = this._staticSlots[index];
+            out[index] = slot.anchor === NO_ANCHOR ? 0 : slot.fade;
+        }
+        return out;
+    }
+
+    /**
+     * REN-1 (second pass): the focus of the last assignment (test API, debug): the viewer's
+     * room with its key lights (roomKeys, the best first = roomKey; null without one), the
+     * entry rooms and theirs (entryKeys[k]: anchor id, null when that room has no usable
+     * fixture). Allocates.
+     */
+    focusState() {
+        const idOf = (index) => (index === NO_ANCHOR ? null : this._anchors[index]?.id ?? null);
+        const roomKeys = [];
+        const entryRooms = [];
+        const entryKeys = [];
+        for (let index = 0; index < this._keys.length; index += 1) {
+            if (index < this._roomKeys) {
+                if (this._keys[index] !== NO_ANCHOR) roomKeys.push(idOf(this._keys[index]));
+            } else if (this._keyRoom[index] !== null) {
+                entryRooms.push(this._keyRoom[index]);
+                entryKeys.push(idOf(this._keys[index]));
+            }
+        }
+        return {
+            roomId: this._keyRoom[0],
+            roomKey: roomKeys[0] ?? null,
+            roomKeys,
+            entryRooms,
+            entryKeys,
+            flickerFloor: this.flickerFloor,
+        };
     }
 
     /**
@@ -756,6 +1130,8 @@ export class FixedLightPool {
         out.transientTakeovers = this.transientTakeovers;
         out.anchors = this._anchorCount;
         out.assigned = assigned;
+        out.keys = this._keyCount;
+        out.flickerFloor = this.flickerFloor;
         return out;
     }
 
@@ -824,6 +1200,7 @@ export class FixedLightPool {
         // An empty set is a filter that was not computed yet (setRoomFilter): no filter.
         const filter = this._roomFilter && this._roomFilter.size !== 0 ? this._roomFilter : null;
         const tuning = LIGHT_POOL_TUNING;
+        const bias = tuning.lookAheadBiasM * this._aheadShare;
         for (let index = 0; index < this._anchorCount; index += 1) {
             const anchor = anchors[index];
             scores[index] = Infinity;
@@ -839,7 +1216,14 @@ export class FixedLightPool {
             }
             const dx = anchor.x - this._viewerX;
             const dz = anchor.z - this._viewerZ;
-            const distance = Math.sqrt(dx * dx + dz * dz);
+            let distance = Math.sqrt(dx * dx + dz * dz);
+            if (bias > 0) {
+                // REN-1: while the viewer moves, an anchor near where they will be counts as
+                // near, and one that is only near where they are as a little farther.
+                const ax = anchor.x - this._aheadX;
+                const az = anchor.z - this._aheadZ;
+                distance = Math.min(distance + bias, Math.sqrt(ax * ax + az * az));
+            }
             if (!(distance <= (anchor.range ?? 0) + tuning.candidateMarginM)) {
                 continue;
             }
@@ -858,6 +1242,83 @@ export class FixedLightPool {
             }
             scores[index] = effective;
         }
+        this._reserveKeys();
+    }
+
+    /**
+     * REN-1 (second pass): the key lights. The candidate (scored above: it has power, its room
+     * is in the room filter) that gives the most light at the viewer gets a score ahead of
+     * every distance score, then the same for each entry room, measured at its door.
+     */
+    _reserveKeys() {
+        const previous = this._keyFlag;
+        this._keyFlag = this._keyPrev;
+        this._keyPrev = previous;
+        this._keyFlag.fill(0, 0, this._anchorCount);
+        this._keyCount = 0;
+        // _keys[0 .. roomKeys) = the viewer's room (the best first), then one per entry
+        // (NO_ANCHOR: the room has no usable fixture left).
+        this._keys.fill(NO_ANCHOR);
+        this._keyRoom.fill(null);
+        const roomKeys = this._roomKeys;
+        for (let index = 0; index < roomKeys; index += 1) {
+            this._keyRoom[index] = this._focusRoom;
+            if (this._focusRoom === null) continue;
+            this._keys[index] = this._reserveKey(this._focusRoom, this._viewerX, this._viewerZ);
+            if (this._keys[index] === NO_ANCHOR) break;
+        }
+        const depth = LIGHT_POOL_TUNING.entryDepthM;
+        for (let index = 0; index < this._chosenCount; index += 1) {
+            // Measured entryDepthM behind the door as the viewer comes to it, not in the doorway:
+            // the weak lamp over a door would otherwise beat the fixture that lights the room.
+            let x = this._chosenX[index];
+            let z = this._chosenZ[index];
+            const dx = x - this._viewerX;
+            const dz = z - this._viewerZ;
+            const distance = Math.sqrt(dx * dx + dz * dz);
+            if (distance > 0.5) {
+                x += (dx / distance) * depth;
+                z += (dz / distance) * depth;
+            }
+            this._keyRoom[roomKeys + index] = this._chosenRoom[index];
+            this._keys[roomKeys + index] = this._reserveKey(this._chosenRoom[index], x, z);
+        }
+    }
+
+    /**
+     * Reserves the candidate of `roomId` that gives the most light at (x, z), if any does.
+     * @returns {number} its anchor index or NO_ANCHOR
+     */
+    _reserveKey(roomId, x, z) {
+        const tuning = LIGHT_POOL_TUNING;
+        const anchors = this._anchors;
+        const scores = this._scores;
+        const soft2 = tuning.keySoftM * tuning.keySoftM;
+        let best = NO_ANCHOR;
+        let bestLight = tuning.keyMinLight;
+        for (let index = 0; index < this._anchorCount; index += 1) {
+            // Not a candidate, or already a key light (scores ≤ KEY_SCORE + keys).
+            if (!(scores[index] < Infinity) || scores[index] < KEY_SCORE / 2) continue;
+            const anchor = anchors[index];
+            if (anchor.roomId !== roomId) continue;
+            const dx = anchor.x - x;
+            const dz = anchor.z - z;
+            const dy = (anchor.y ?? tuning.viewerEyeM) - tuning.viewerEyeM;
+            const d2 = dx * dx + dz * dz + dy * dy;
+            const range = anchor.range ?? 0;
+            if (range > 0 && d2 > range * range) continue;
+            let light = ((anchor.intensity ?? 0) * (anchor.powerScale ?? 1)) / (d2 + soft2);
+            if (this._keyPrev[index]) light *= tuning.keyHysteresis;
+            if (light > bestLight) {
+                bestLight = light;
+                best = index;
+            }
+        }
+        if (best === NO_ANCHOR) return NO_ANCHOR;
+        scores[best] = KEY_SCORE + this._keyCount;
+        this._keyFlag[best] = 1;
+        this._keyCount += 1;
+        return best;
     }
 
     _assignAnchors() {
@@ -877,9 +1338,15 @@ export class FixedLightPool {
         // Keep slots whose anchor (current or pending) is still selected, free the rest.
         for (let slotIndex = 0; slotIndex < slots.length; slotIndex += 1) {
             const slot = slots[slotIndex];
-            if (slot.anchor !== NO_ANCHOR && flags[slot.anchor]) {
+            const pending = slot.next !== NO_ANCHOR && slot.next !== slot.anchor && flags[slot.next] === 1;
+            if (pending && slot.leaving && slot.anchor !== NO_ANCHOR && flags[slot.anchor]
+                && this._scores[slot.next] < this._scores[slot.anchor]) {
+                // REN-1 (second pass): a move that is already fading out towards a better anchor
+                // goes on, although its old anchor is selected again (the selection changed on
+                // the way). Turning back cost the better anchor a whole new fade-out elsewhere.
+            } else if (slot.anchor !== NO_ANCHOR && flags[slot.anchor]) {
                 slot.next = slot.anchor;
-            } else if (slot.next !== NO_ANCHOR && flags[slot.next] && slot.next !== slot.anchor) {
+            } else if (pending) {
                 // pending switch stays
             } else {
                 slot.next = NO_ANCHOR;
@@ -905,6 +1372,11 @@ export class FixedLightPool {
             if (this._pendingSlot[anchorIndex] !== NO_ANCHOR) {
                 continue;
             }
+            // Still lit by a slot that moves on to a better anchor (above): it gets a slot
+            // again at an assignment after that slot let go of it, not a second one now.
+            if (this._currentSlot[anchorIndex] !== NO_ANCHOR) {
+                continue;
+            }
             const slotIndex = this._pickFreeStaticSlot(this._anchors[anchorIndex]?.castShadow === true);
             if (slotIndex === NO_ANCHOR) {
                 break;
@@ -922,8 +1394,16 @@ export class FixedLightPool {
             if (slot.next !== NO_ANCHOR) {
                 continue;
             }
-            // Prefer dark slots (no fade-out needed), then a matching shadow capability.
-            const rank = (slot.anchor === NO_ANCHOR ? 0 : 2) + (slot.shadow === wantsShadow ? 0 : 1);
+            // Prefer dark slots (no fade-out needed), then a matching shadow capability. Among
+            // the lit ones (REN-1): a slot already on its way out (the lower its light, the
+            // sooner it is free), then one that lights nothing the viewer sees, then the rest.
+            let rank = (slot.shadow === wantsShadow ? 0 : 1);
+            if (slot.anchor !== NO_ANCHOR) {
+                if (slot.fade <= 0) rank += 0;
+                else if (slot.leaving) rank += 2 + slot.fade * 0.5;
+                else if (!this._anchorSeen(slot.anchor)) rank += 2.6;
+                else rank += 2.8;
+            }
             if (rank < bestRank) {
                 bestRank = rank;
                 best = slotIndex;
@@ -932,37 +1412,184 @@ export class FixedLightPool {
         return best;
     }
 
+    /**
+     * REN-1: lets the waiting slots with the nearest new anchors start their fade-out while
+     * fewer than the limit are "away". A slot that waits keeps its light.
+     *
+     * Second pass: away = fading out, or on a new anchor and not yet transitSettledFade faded
+     * in. Before, only the fade-outs counted and a slot whose room had left the room filter did
+     * not wait at all: when the camera's room changed, every such slot went out together and
+     * the replacements were all still fading in. On low all three static lights were dark for
+     * 0.1–0.2 s ("all lights go out at once"). A fixture outside the room filter still lights
+     * the corridor next to its room (no pool light casts a shadow), so it now keeps its light
+     * until its turn; it only fades out faster (keyFadeOutS). Slots that give no light (free,
+     * faded out, switched-off anchor) never wait. A key light starts at once, whatever else
+     * is away, as long as one slot stays settled; it counts as away for the others.
+     */
+    _startSwitches() {
+        const slots = this._staticSlots;
+        const tuning = LIGHT_POOL_TUNING;
+        const limit = Math.max(1, Math.floor(slots.length / tuning.switchGroup));
+        let away = 0;
+        let waiting = 0;
+        for (let slotIndex = 0; slotIndex < slots.length; slotIndex += 1) {
+            const slot = slots[slotIndex];
+            if (slot.next === slot.anchor) {
+                slot.leaving = false;
+                if (slot.anchor !== NO_ANCHOR && slot.fade < tuning.transitSettledFade) away += 1;
+            } else if (slot.anchor === NO_ANCHOR || slot.fade <= 0 || !this._anchorEmits(slot.anchor)) {
+                // Dark (free slot, switched-off anchor): nothing is lost, no need to wait.
+                slot.leaving = true;
+            } else if (slot.leaving) {
+                away += 1;
+            } else {
+                waiting += 1;
+            }
+        }
+        // A key light does not wait for the group's turn, as long as one slot stays settled:
+        // behind an ordinary move (0.2 s out, 0.15 s in) it came on after the viewer was
+        // through the next door when two doors stand 3 m apart.
+        for (let slotIndex = 0; slotIndex < slots.length && waiting > 0 && away < slots.length - 1; slotIndex += 1) {
+            const slot = slots[slotIndex];
+            if (slot.next === slot.anchor || slot.leaving || slot.next === NO_ANCHOR || !this._keyFlag[slot.next]) continue;
+            slot.leaving = true;
+            away += 1;
+            waiting -= 1;
+        }
+        while (waiting > 0 && away < limit) {
+            let best = NO_ANCHOR;
+            let bestScore = Infinity;
+            for (let slotIndex = 0; slotIndex < slots.length; slotIndex += 1) {
+                const slot = slots[slotIndex];
+                if (slot.next === slot.anchor || slot.leaving) continue;
+                // A slot that only goes dark (no new anchor) yields to those that bring light.
+                const score = slot.next === NO_ANCHOR ? Number.MAX_VALUE : this._scores[slot.next];
+                if (best === NO_ANCHOR || score < bestScore) {
+                    best = slotIndex;
+                    bestScore = score;
+                }
+            }
+            if (best === NO_ANCHOR) break;
+            slots[best].leaving = true;
+            away += 1;
+            waiting -= 1;
+        }
+    }
+
+    /** True when the anchor at `index` has power (a dead or switched-off anchor emits nothing). */
+    _anchorEmits(index) {
+        const anchor = this._anchors[index];
+        return Boolean(anchor) && (anchor.intensity ?? 0) * (anchor.powerScale ?? 1) > 0;
+    }
+
+    /**
+     * True when the anchor at `index` emits light the viewer can see: it has power (a dead or
+     * switched-off anchor emits nothing) and was a candidate of the last assignment (inside
+     * the room filter and within range).
+     */
+    _anchorSeen(index) {
+        const anchor = this._anchors[index];
+        return Boolean(anchor) && (anchor.intensity ?? 0) * (anchor.powerScale ?? 1) > 0 && this._scores[index] < Infinity;
+    }
+
     _updateStaticSlots(step, elapsed) {
         const fadeStep = step / LIGHT_POOL_TUNING.fadeS;
+        const keyStep = step / LIGHT_POOL_TUNING.keyFadeOutS;
+        this._startSwitches();
         for (let slotIndex = 0; slotIndex < this._staticSlots.length; slotIndex += 1) {
             const slot = this._staticSlots[slotIndex];
             const light = this.staticLights[slotIndex];
             if (slot.next !== slot.anchor) {
-                slot.fade -= fadeStep;
-                if (slot.fade <= 0) {
-                    slot.fade = 0;
-                    this._switchSlot(slot, light);
+                if (slot.leaving) {
+                    // REN-1 (second pass): a slot that makes room for a key light hurries, and
+                    // so does one that lights nothing the viewer sees (its room left the room
+                    // filter: only its leak through the walls fades, quickly but not in one frame).
+                    const hurry = (slot.next !== NO_ANCHOR && this._keyFlag[slot.next] === 1) || !this._anchorSeen(slot.anchor);
+                    slot.fade -= hurry ? keyStep : fadeStep;
+                    if (slot.fade <= 0) {
+                        slot.fade = 0;
+                        slot.leaving = false;
+                        this._switchSlot(slot, light);
+                    }
+                } else if (slot.fade < 1) {
+                    // Waiting for its turn (a fade-in the assignment interrupted goes on).
+                    slot.fade = Math.min(1, slot.fade + fadeStep);
                 }
             } else if (slot.anchor !== NO_ANCHOR && slot.fade < 1) {
                 slot.fade = Math.min(1, slot.fade + fadeStep);
             }
+        }
+        const floor = this._updateFlickerFloor(step);
+        for (let slotIndex = 0; slotIndex < this._staticSlots.length; slotIndex += 1) {
+            const slot = this._staticSlots[slotIndex];
+            const light = this.staticLights[slotIndex];
             if (slot.anchor === NO_ANCHOR) {
                 light.intensity = 0;
                 continue;
             }
             const anchor = this._anchors[slot.anchor];
             const power = (anchor.intensity ?? 0) * (anchor.powerScale ?? 1);
-            const factor = anchor.flicker && anchor.flicker !== "none"
+            let factor = anchor.flicker && anchor.flicker !== "none"
                 ? this._flickerFactor(anchor.flicker, elapsed, this._phase[slot.anchor])
                 : 1;
+            // REN-1 (second pass): the light of a faulty fixture dips to the floor, not to zero.
+            if (floor > 0 && factor < 1 && isHardFlicker(anchor.flicker)) factor = floor + (1 - floor) * factor;
             light.intensity = power > 0 ? power * factor * slot.fade : 0;
         }
+    }
+
+    /**
+     * REN-1 (second pass): how far the light of faulty fixtures may dip. From the light every
+     * lit slot gives at the viewer (power × fade / distance², inside its range): when the faulty
+     * ones give more than 1 − flickerKeepShare of it, their dips stop at the floor that keeps
+     * flickerKeepShare of the whole. Smoothed (flickerFloorRateUp / Down). No allocation.
+     * @returns {number} the floor in effect, 0..flickerKeepShare
+     */
+    _updateFlickerFloor(step) {
+        const tuning = LIGHT_POOL_TUNING;
+        const near2 = tuning.keyNearM * tuning.keyNearM;
+        let steady = 0;
+        let hard = 0;
+        for (let slotIndex = 0; slotIndex < this._staticSlots.length; slotIndex += 1) {
+            const slot = this._staticSlots[slotIndex];
+            if (slot.anchor === NO_ANCHOR || !(slot.fade > 0)) continue;
+            const anchor = this._anchors[slot.anchor];
+            const power = (anchor.intensity ?? 0) * (anchor.powerScale ?? 1);
+            if (!(power > 0)) continue;
+            const dx = anchor.x - this._viewerX;
+            const dz = anchor.z - this._viewerZ;
+            const dy = (anchor.y ?? tuning.viewerEyeM) - tuning.viewerEyeM;
+            const d2 = dx * dx + dz * dz + dy * dy;
+            const range = anchor.range ?? 0;
+            if (range > 0 && d2 > range * range) continue;
+            const given = (power * slot.fade) / (d2 > near2 ? d2 : near2);
+            if (isHardFlicker(anchor.flicker)) {
+                hard += given;
+                continue;
+            }
+            const elsewhere = this._focusRoom !== null && anchor.roomId !== this._focusRoom ? tuning.otherRoomShare : 1;
+            steady += given * elsewhere * (anchor.flicker && anchor.flicker !== "none" ? tuning.softFlickerShare : 1);
+        }
+        let target = 0;
+        if (hard > 0) {
+            const spare = 1 - tuning.flickerKeepShare;
+            const share = hard / (hard + steady);
+            if (share > spare) target = 1 - spare / share;
+        }
+        if (this._flickerFloorSet && step > 0) {
+            const rate = target > this.flickerFloor ? tuning.flickerFloorRateUp : tuning.flickerFloorRateDown;
+            this.flickerFloor += (target - this.flickerFloor) * (1 - Math.exp(-rate * step));
+        } else {
+            this.flickerFloor = target;
+            this._flickerFloorSet = true;
+        }
+        return this.flickerFloor;
     }
 
     _switchSlot(slot, light) {
         const previous = slot.anchor;
         const next = slot.next;
-        if (previous !== NO_ANCHOR) {
+        if (previous !== NO_ANCHOR && this._currentSlot[previous] === slot.index) {
             this._currentSlot[previous] = NO_ANCHOR;
         }
         slot.anchor = next;

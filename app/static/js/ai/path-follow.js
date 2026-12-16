@@ -61,6 +61,15 @@ export class PathFollower {
         this.needsRepull = false;
         this.repullTimer = 0;
         this.done = true;
+        // Largest corner-rounding radius of this route. Infinity = the speed rule (graph routes
+        // through open floor); routes with legs planned on the walk grid hug the corners of
+        // props and set a small one, or the waypoint behind a shelf end would count as passed
+        // from 2 m away and the agent would head through the shelf (hotfix AI-2).
+        this.maxCorner = Infinity;
+        // Extra clearance of the caller's string pulling on this route (m). 0 = graph routes;
+        // Infinity = no pulling at all: a route with walk-grid legs is already pulled by its
+        // planner and hugs jambs and prop corners (enemy-manager._gridRoute).
+        this.pullMargin = 0;
         this._pull = { index: 0, rays: 0 };
     }
 
@@ -96,6 +105,8 @@ export class PathFollower {
         this.repullTimer = 0;
         this.needsRepull = this.count > 1;
         this.done = this.count === 0;
+        this.maxCorner = Infinity;
+        this.pullMargin = 0;
     }
 
     /** Copies `count` points from array-likes xs / zs. */
@@ -162,8 +173,8 @@ export class PathFollower {
     repull(px, pz, radius, clear, maxAhead = PATH_FOLLOW.maxPullWaypoints) {
         this.repullTimer = 0;
         this.needsRepull = false;
-        if (this.count === 0) return 0;
-        const result = stringPull(px, pz, this.xs, this.zs, this.target, this.count, radius, clear, maxAhead, this._pull);
+        if (this.count === 0 || this.pullMargin === Infinity) return 0;
+        const result = stringPull(px, pz, this.xs, this.zs, this.target, this.count, radius + this.pullMargin, clear, maxAhead, this._pull);
         this.target = result.index;
         return result.rays;
     }
@@ -190,7 +201,7 @@ export class PathFollower {
             return out;
         }
         const lookahead = lookaheadDistance(speed);
-        const corner = cornerRadius(speed);
+        const corner = Math.min(cornerRadius(speed), this.maxCorner);
         const last = this.count - 1;
 
         // Waypoint advance: reached, or past the corner towards the next segment.

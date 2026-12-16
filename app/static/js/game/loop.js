@@ -6,6 +6,11 @@
 // A4: an optional frame cap (render/frame-pacing.js, set by render/install.js) skips
 // whole rAF callbacks on high refresh displays, and every rendered frame while playing
 // feeds the pipeline's adaptive resolution (rendering.sampleFrame, 01 §4.7, §4.8).
+// REN-1 (hotfix v7.1): a skipped callback shows the previous frame only while the canvas
+// still holds it. After the canvas was reallocated (window resize, new pixel ratio:
+// rendering.needsRedraw) the browser would present it empty, so the cap never skips then.
+// The adaptive resolution itself no longer touches the canvas after a frame was drawn
+// (rendering.sampleFrame only notes the scale; render() applies it before drawing).
 import * as THREE from "three";
 import { perf as sharedPerf } from "../core/perf.js";
 
@@ -105,9 +110,17 @@ export class GameLoop {
         }
         this._tick = (now) => {
             globalThis.requestAnimationFrame(this._tick);
-            if (this.frameCap && !this.frameCap.shouldRender(now)) return;
+            if (this.frameCap && !this.frameCap.shouldRender(now) && !this._canvasNeedsFrame()) return;
             this.frame();
         };
+    }
+
+    /**
+     * REN-1: true when the visible canvas was reallocated since the last draw (it is empty);
+     * the frame cap must not skip this callback, or one black frame is presented.
+     */
+    _canvasNeedsFrame() {
+        return this.ctx.rendering?.needsRedraw === true && document.body.classList.contains("game-active");
     }
 
     /** Replaces the system list (level-runtime calls it once a sector is built). Stable sort by order. */

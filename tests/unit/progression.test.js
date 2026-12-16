@@ -170,7 +170,8 @@ describe("tips", () => {
     });
 
     it("describes the motion sensor layer of the minimap (C7: no separate radar, enemies only)", () => {
-        expect(TIPS.radar).toBe("Senzor pohybu na mapě okolí: červená tečka = vetřelec, blikající = na stropě, kroužek = boss.");
+        // MAP-1: the tip also says that the sensor shows only the explored part of the map.
+        expect(TIPS.radar).toBe("Senzor pohybu na mapě okolí: červená tečka = vetřelec, blikající = na stropě, kroužek = boss. Ukazuje jen prozkoumané prostory.");
         expect(TIPS.radar).not.toMatch(/kosočtverec|přeživší/);
     });
 });

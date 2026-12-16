@@ -9,6 +9,9 @@
 // sampleIrradiance), baked bounce light (D7: constant per-room fill at once, the
 // bake replaces it off the main thread), AmbientTracker → pool.setAmbient
 // (over bakeField2D once baked), exposure estimate.
+// REN-1 (hotfix v7.1): every frame the rig tells the pool which room the camera is in and
+// which doors of that room are near (pool.setFocus), so the pool keeps a key light lit in the
+// room and behind the doors the player walks to (render/light-pool.js).
 // The rig creates no PointLight or SpotLight (04 §16.3): every light belongs to
 // the pool (A). Fog and environment are session objects: the FogExp2 instance
 // and the PMREM size never change, so no program is recompiled between sectors
@@ -117,6 +120,78 @@ export function prepareLightingSession(ctx, options = {}) {
     }
     session.prepared = true;
     return true;
+}
+
+/** Doors farther than this from the camera are not handed to the pool (its entry radius + hold). */
+export const FOCUS_DOOR_RADIUS = 9;
+/** Leaves this far open count as open: the room behind is seen (world/doors.js visibleAbove). */
+export const FOCUS_OPEN_ABOVE = 0.02;
+
+/**
+ * REN-1 (hotfix v7.1): the pool's focus of a sector. `update(x, z)` finds the camera's room and
+ * hands the pool the doors of that room that can be walked through and are near
+ * (pool.setFocus): the room on the other side, the door's position, whether it is open.
+ * Always-open portals (door.kind "open": zone borders inside one space) are not doors here:
+ * both sides are seen all the time and the distance score serves them. Locked doors lead
+ * nowhere. Allocation free per frame.
+ * @param {object} world WorldData (doors, collision.roomAt, worldHooks.doors)
+ * @param {object|null} pool FixedLightPool
+ * @param {(x: number, z: number) => string|null} [roomAt] fallback room lookup (RoomLightField)
+ */
+export function createPoolFocus(world, pool, roomAt = null) {
+    const active = typeof pool?.setFocus === "function";
+    const byRoom = new Map();
+    let longest = 0;
+    if (active) {
+        for (const door of world?.doors ?? []) {
+            if (!door || door.kind === "open" || door.a === door.b) continue;
+            for (const [from, to] of [[door.a, door.b], [door.b, door.a]]) {
+                if (from === null || from === undefined || to === null || to === undefined) continue;
+                if (!byRoom.has(from)) byRoom.set(from, []);
+                byRoom.get(from).push({ id: door.id, roomId: to, x: door.x, z: door.z });
+                longest = Math.max(longest, byRoom.get(from).length);
+            }
+        }
+    }
+    const entries = Array.from({ length: longest }, () => ({ roomId: null, x: 0, z: 0, open: false }));
+    let roomId = null;
+    return {
+        active,
+        /** Room of the camera at the last update (null before the first one or outside every room). */
+        get roomId() {
+            return roomId;
+        },
+        update(x, z) {
+            if (!active) return 0;
+            const found = world?.collision?.roomAt?.(x, z) ?? roomAt?.(x, z) ?? null;
+            // Between two cells of the walk grid (a door frame) the last room stays.
+            if (found !== null) roomId = found;
+            const doors = roomId === null ? null : byRoom.get(roomId) ?? null;
+            const hooks = world?.worldHooks?.doors ?? null;
+            let count = 0;
+            if (doors) {
+                for (let index = 0; index < doors.length; index += 1) {
+                    const door = doors[index];
+                    const dx = door.x - x;
+                    const dz = door.z - z;
+                    if (dx * dx + dz * dz > FOCUS_DOOR_RADIUS * FOCUS_DOOR_RADIUS) continue;
+                    if (hooks?.isLocked?.(door.id)) continue;
+                    const entry = entries[count];
+                    entry.roomId = door.roomId;
+                    entry.x = door.x;
+                    entry.z = door.z;
+                    // Without door hooks (unit tests, legacy worlds) a door counts as open.
+                    entry.open = typeof hooks?.getOpenness === "function" ? hooks.getOpenness(door.id) > FOCUS_OPEN_ABOVE : true;
+                    count += 1;
+                }
+            }
+            pool.setFocus(roomId, entries, count);
+            return count;
+        },
+        dispose() {
+            if (active) pool.setFocus(null, null, 0);
+        },
+    };
 }
 
 /** Ambient colour of a theme: the main white balance, half way to neutral (sRGB hex). */
@@ -270,6 +345,12 @@ export function createLightingV7(ctx, world, config, options = {}) {
             hemisphere: { sky: 0xffffff, ground: 0x000000, intensity: 0 },
         });
     }
+    // REN-1: the pool's focus (camera room and its doors), see createPoolFocus.
+    const focus = createPoolFocus(world, fixedPool ? pool : null, (x, z) => {
+        const position = field.roomIndexAt(x, z);
+        return position >= 0 ? world.rooms?.[position]?.id ?? null : null;
+    });
+    focus.update(start.x ?? 0, start.z ?? 0);
 
     // 4. Fog and background: one FogExp2 per session, recoloured (04 §5.7).
     if (session) applyFog(scene, session, theme);
@@ -432,6 +513,8 @@ export function createLightingV7(ctx, world, config, options = {}) {
         lenses,
         field,
         tracker,
+        /** REN-1: the pool's focus of this sector (camera room, near doors). */
+        focus,
         /** Sector mean of the room bounce: constant bakedIrradiance of baked meshes outside the static world. */
         bakedFallbackIrradiance: fallbackIrradiance,
         /** bakeField2D sampler once baked (IrradianceField), else null. */
@@ -461,6 +544,7 @@ export function createLightingV7(ctx, world, config, options = {}) {
                 eye.y = position.y;
                 eye.z = position.z;
             }
+            focus.update(viewer.x, viewer.z);
             pool?.update(dt, viewer, t);
             if (field.update(dt) > 0) {
                 lenses.refreshAll(t);
@@ -595,6 +679,7 @@ export function createLightingV7(ctx, world, config, options = {}) {
             bakeState.task?.cancel();
             bakedField = null;
             pool?.setAnchors([]);
+            focus.dispose();
             lenses.dispose();
             // Only this sector's registration (the next sector may already have its own).
             if (detailMeshes && ctx.visibility?.detailSource === detailMeshes) ctx.visibility.setDetail(null);

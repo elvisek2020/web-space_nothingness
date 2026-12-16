@@ -469,3 +469,225 @@ for (const quality of ["high", "low"]) {
         }
     });
 }
+
+// REN-1 (hotfix v7.1): "the picture blinks to black now and then while walking". The cause was
+// the adaptive resolution: it changed the pixel ratio after a frame had been drawn, which
+// reallocates the canvas, and the browser presented that empty canvas for one frame. The test
+// walks a route through doors with the real game loop (rAF) and, at the end of every frame
+// (after the loop's callback), checks what the browser is about to present:
+//   - the canvas was drawn after its last reallocation (needsRedraw false) and its back buffer
+//     is not empty, also in the frames where the adaptive resolution changes the scale on the
+//     game's own path (GameLoop._measure → pipeline.sampleFrame, requestAdaptiveScaleForTest);
+//   - the room of the camera is visible and the set of visible rooms is never empty;
+//   - the light pool always lights anchors in the active rooms (in the player's room or next
+//     door in more than 90 % of the frames), none outside them for longer than it needs to follow;
+//   - no frame is a blink: darker than 40 % of both its neighbours;
+//   - second pass (the verification found rooms that stayed dark for 0.2–0.5 s after the
+//     player had walked in): at the frame the player's room changes through a real door, the
+//     key light of the new room (the fixture that lights it most, lightPool.focus.roomKey)
+//     already holds a slot and is at least 60 % faded in; the floor of faulty fixtures stays
+//     within its range.
+// SwiftShader draws the same pixels as a GPU here; only the frame times differ.
+const REN1_SCALES = { high: [0.9, 0.8, 0.7, 0.85, 1], low: [0.9, 0.8, 0.6, 0.75, 1] };
+
+for (const quality of ["high", "low"]) {
+    test(`walking through doors never presents an empty or blinking frame (REN-1, ${quality})`, async ({ page }) => {
+        test.setTimeout(300_000);
+        await page.setViewportSize({ width: 480, height: 300 });
+        await page.addInitScript((value) => localStorage.setItem("orion_quality", value), quality);
+        await openTestGame(page, { render: "full" });
+        const result = await page.evaluate(async ({ scales }) => {
+            const game = window.__game;
+            await game.skipToLevel(1);
+            game.setGodmode(true);
+            await game.prewarm();
+            game.resetPerf();
+            const rooms = game.getRooms();
+            const byId = new Map(rooms.map((room) => [room.id, room]));
+            const doors = game.getDoors();
+            const neighbours = new Map(rooms.map((room) => [room.id, new Set([room.id])]));
+            for (const door of doors) {
+                neighbours.get(door.a)?.add(door.b);
+                neighbours.get(door.b)?.add(door.a);
+            }
+            // Route: the longest nav path from the start room (most doors on the way).
+            const start = game.getPlayerRoomId();
+            let path = [];
+            for (const room of rooms) {
+                if (room.isBoss || room.id === start) continue;
+                const candidate = game.getNavPath(start, room.id);
+                if (candidate.length > path.length) path = candidate;
+            }
+            const canvas = document.getElementById("game-canvas");
+            const gl = canvas.getContext("webgl2");
+            const rows = 3;
+            const width = 96;
+            const pixels = new Uint8Array(4 * width);
+            /** Mean luma of three rows of the real back buffer (what will be presented). */
+            const backBuffer = () => {
+                const previous = gl.getParameter(gl.READ_FRAMEBUFFER_BINDING);
+                if (previous) gl.bindFramebuffer(gl.READ_FRAMEBUFFER, null);
+                let sum = 0;
+                for (let row = 1; row <= rows; row += 1) {
+                    const y = Math.floor((gl.drawingBufferHeight * row) / (rows + 1));
+                    const x = Math.max(0, (gl.drawingBufferWidth - width) >> 1);
+                    gl.readPixels(x, y, width, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+                    for (let i = 0; i < pixels.length; i += 4) sum += 0.2126 * pixels[i] + 0.7152 * pixels[i + 1] + 0.0722 * pixels[i + 2];
+                }
+                if (previous) gl.bindFramebuffer(gl.READ_FRAMEBUFFER, previous);
+                return sum / (rows * width * 255);
+            };
+            const frames = [];
+            const problems = [];
+            const visited = new Set();
+            // Real doors (with leaves) by the pair of rooms they join; zone borders ("open") are not doors.
+            const realDoors = new Set();
+            for (const door of doors) {
+                if (door.kind === "open") continue;
+                realDoors.add(`${door.a}|${door.b}`);
+                realDoors.add(`${door.b}|${door.a}`);
+            }
+            const entries = [];
+            let previousRoom = null;
+            let floorMax = 0;
+            let hop = 0;
+            let frameIndex = 0;
+            let nextScale = 0;
+            let outsideMs = 0;
+            let nearFrames = 0;
+            let nearLit = 0;
+            let lastFrameAt = 0;
+            const scaleFrames = [];
+            await new Promise((resolve) => {
+                // Registered after the loop's rAF callback: runs at the end of every frame.
+                const tick = () => {
+                    frameIndex += 1;
+                    const stats = game.getRenderStats();
+                    const visibility = game.getVisibilityStats();
+                    const pool = stats.lightPool;
+                    const roomId = game.getPlayerRoomId();
+                    if (roomId) visited.add(roomId);
+                    const luma = backBuffer();
+                    const assigned = pool.assignedRoomIds.filter((id) => id !== null);
+                    const near = neighbours.get(roomId) ?? new Set();
+                    frames.push({
+                        luma,
+                        scale: stats.renderScale,
+                        canvas: gl.drawingBufferWidth,
+                        visible: visibility.visibleRooms,
+                        room: roomId,
+                    });
+                    const fail = (what) => { if (problems.length < 12) problems.push(`frame ${frameIndex} in ${roomId}: ${what}`); };
+                    if (stats.needsRedraw) fail("the canvas was reallocated after the frame was drawn");
+                    if (!(luma > 0)) fail("empty back buffer");
+                    if (gl.drawingBufferWidth !== canvas.width) fail("drawing buffer and canvas sizes differ");
+                    if (!(visibility.visibleRooms >= 1)) fail("no visible room");
+                    if (roomId && visibility.currentRoomId !== roomId) fail(`camera room ${visibility.currentRoomId} is not the player's room`);
+                    if (assigned.length < 1) fail("the light pool lights no anchor");
+                    // The pool reassigns when a lit anchor leaves the active rooms and fades the
+                    // slot out in 0.2 s of game time: such an anchor may stay lit for a moment,
+                    // not for a second (game time: the loop clamps a slow frame to 0.05 s).
+                    const outside = Boolean(pool.roomFilter) && assigned.some((id) => !pool.roomFilter.includes(id));
+                    const now = performance.now();
+                    const gameMs = lastFrameAt ? Math.min(50, now - lastFrameAt) : 0;
+                    outsideMs = outside ? outsideMs + gameMs : 0;
+                    if (outsideMs > 1000) fail("an anchor outside the active rooms stayed lit for more than a second of game time");
+                    if (pool.roomFilter && !assigned.some((id) => pool.roomFilter.includes(id))) fail(`no light in the active rooms (${assigned.join(",")})`);
+                    // Statistic: a light in the player's room or right behind one of its doors
+                    // (the nearest anchors may be two doors away in a junction).
+                    if (roomId) {
+                        nearFrames += 1;
+                        if (assigned.some((id) => near.has(id))) nearLit += 1;
+                    }
+                    // Second pass: the room the player just walked into through a door is lit.
+                    if (roomId && previousRoom && roomId !== previousRoom && realDoors.has(`${previousRoom}|${roomId}`)) {
+                        const focus = pool.focus;
+                        const slot = focus?.roomKey ? pool.assignedAnchorIds.indexOf(focus.roomKey) : -1;
+                        const fade = slot >= 0 ? pool.slotFades[slot] : 0;
+                        entries.push({ from: previousRoom, to: roomId, focusRoom: focus?.roomId ?? null, key: focus?.roomKey ?? null, fade });
+                        if (focus?.roomId !== roomId) fail(`the pool's focus is ${focus?.roomId}, not the player's room`);
+                        // A room without a usable fixture (all dead) has no key light.
+                        if (focus?.roomKey && !(fade >= 0.6)) fail(`walked in from ${previousRoom}: the key light ${focus.roomKey} is at ${fade.toFixed(2)}`);
+                    }
+                    if (roomId) previousRoom = roomId;
+                    floorMax = Math.max(floorMax, pool.flickerFloor ?? 0);
+                    if (!(pool.flickerFloor >= 0 && pool.flickerFloor <= 0.72 + 1e-6)) fail(`flicker floor ${pool.flickerFloor}`);
+                    // Adaptive resolution steps on the game's own path, spread over the walk.
+                    if (nextScale < scales.length && frameIndex % 14 === 7) {
+                        game.requestAdaptiveScaleForTest(scales[nextScale]);
+                        scaleFrames.push(frameIndex);
+                        nextScale += 1;
+                    }
+                    // Walk at the game's speed: one 60 Hz step per 1/60 s of frame time (at most
+                    // three: the loop clamps a slow frame to 0.05 s).
+                    const target = path[hop];
+                    if (!target || frameIndex > 1500) {
+                        resolve();
+                        return;
+                    }
+                    const frameMs = lastFrameAt ? now - lastFrameAt : 16.7;
+                    lastFrameAt = now;
+                    const steps = Math.max(1, Math.min(3, Math.round(frameMs / (1000 / 60))));
+                    const position = game.walkToward(target.x, target.z, steps / 60);
+                    if (Math.hypot(position.x - target.x, position.z - target.z) < 0.5) hop += 1;
+                    requestAnimationFrame(tick);
+                };
+                requestAnimationFrame(tick);
+            });
+            const stats = game.getRenderStats();
+            return {
+                frames,
+                problems,
+                scaleFrames,
+                requested: nextScale,
+                nearLitShare: nearFrames ? nearLit / nearFrames : 1,
+                entries,
+                floorMax,
+                hops: hop,
+                pathLength: path.length,
+                visited: [...visited],
+                doorsOnRoute: [...visited].filter((id) => byId.has(id)).length - 1,
+                scaleChanges: stats.scaleChanges,
+                canvasResizes: stats.canvasResizes,
+                finalScale: stats.renderScale,
+                quality: stats.quality,
+                composer: stats.composer,
+                compileEvents: game.getPerf().compileEvents,
+            };
+        }, { scales: REN1_SCALES[quality] });
+
+        const lumas = result.frames.map((frame) => frame.luma);
+        const blinks = [];
+        for (let index = 1; index < lumas.length - 1; index += 1) {
+            if (lumas[index] < 0.4 * Math.min(lumas[index - 1], lumas[index + 1])) blinks.push({ index, luma: lumas[index], before: lumas[index - 1], after: lumas[index + 1] });
+        }
+        const keyed = result.entries.filter((entry) => entry.key);
+        const entryFades = keyed.map((entry) => entry.fade);
+        const summary = `${quality}: ${result.frames.length} frames, ${result.visited.length} rooms, hops ${result.hops}/${result.pathLength}, `
+            + `scale changes ${result.scaleChanges} (requested ${result.requested}), luma min ${Math.min(...lumas).toFixed(4)}, blinks ${blinks.length}, `
+            + `light in the player's room or next door ${(result.nearLitShare * 100).toFixed(1)} % of frames, `
+            + `rooms entered through doors ${result.entries.length} (with a key light ${keyed.length}, its fade at entry min ${entryFades.length ? Math.min(...entryFades).toFixed(2) : "–"}, `
+            + `fully lit ${keyed.filter((entry) => entry.fade >= 0.99).length}), flicker floor max ${result.floorMax.toFixed(2)}`;
+        test.info().annotations.push({ type: "REN-1", description: summary });
+        console.log(`[REN-1] ${summary}`);
+
+        expect(result.quality).toBe(quality);
+        expect(result.composer).toBe(quality === "high");
+        // The route really leads through doors and the adaptive steps really happened.
+        expect(result.hops, "waypoints reached").toBe(result.pathLength);
+        expect(result.visited.length, `rooms on the route: ${result.visited.join(",")}`).toBeGreaterThanOrEqual(4);
+        expect(result.requested).toBe(REN1_SCALES[quality].length);
+        expect(result.scaleChanges, "adaptive scale changes applied").toBe(REN1_SCALES[quality].length);
+        expect(new Set(result.frames.map((frame) => frame.canvas)).size, "canvas sizes seen").toBeGreaterThanOrEqual(3);
+        // Nothing empty, dark or unlit was ever about to be presented.
+        expect(result.problems, result.problems.join("\n")).toEqual([]);
+        expect(result.nearLitShare, "frames with a light in the player's room or next door").toBeGreaterThan(0.9);
+        // The route goes through real doors, and every room behind one was lit when the player came in.
+        expect(result.entries.length, "rooms entered through doors").toBeGreaterThanOrEqual(2);
+        expect(keyed.length, "… that have a key light").toBeGreaterThanOrEqual(2);
+        expect(Math.min(...entryFades), `key light at entry: ${JSON.stringify(keyed)}`).toBeGreaterThanOrEqual(0.6);
+        expect(Math.min(...lumas), "darkest frame").toBeGreaterThan(0);
+        expect(blinks, JSON.stringify(blinks)).toEqual([]);
+        expect(result.compileEvents, "scale changes compile nothing").toBe(0);
+    });
+}

@@ -328,10 +328,16 @@ export function hearEvent(perception, memory, intensity, record, now, opts) {
     let node = -1;
     const graph = opts?.graph;
     if (graph) {
-        node = graph.nearestNode(hx, hz);
-        if (node >= 0) {
-            hx = graph.x[node];
-            hz = graph.z[node];
+        if (graph.floorAt(hx, hz)) {
+            // On open floor (v7 walk grid): the listener goes to the very spot, not to a graph
+            // node a few metres off that may lie behind a shelf (hotfix AI-2).
+            node = graph.nodeAt(hx, hz);
+        } else {
+            node = graph.nearestNode(hx, hz);
+            if (node >= 0) {
+                hx = graph.x[node];
+                hz = graph.z[node];
+            }
         }
     }
     heard.valid = true;
@@ -341,6 +347,50 @@ export function hearEvent(perception, memory, intensity, record, now, opts) {
     heard.t = now;
     heard.node = node;
     return HEAR_RESULT.HEARD;
+}
+
+/**
+ * Proximity sense (hotfix AI-2): the player a few metres away in the same space is noticed
+ * without a line of sight (breathing, steps on the grating): awareness rises by
+ * presenceGain × strength per second up to the hearing cap (never COMBAT by itself) and the
+ * player's position becomes the heard stimulus (refreshed every presenceRefresh s). An agent
+ * that lost sight less than loseSightSeconds ago keeps its last known position on the player.
+ * strength = 1 − d / presenceRange (0 = out of range or a wall between).
+ * opts: { enabled = true, grace = false, scale = 1, loseSightSeconds }. Returns true when sensed.
+ */
+export function sensePresence(perception, memory, strength, dt, now, px, pz, node, opts = null) {
+    if (!(strength > 0) || opts?.enabled === false) return false;
+    perception.lastStimulusAt = now;
+    if (perception.awareness < HEARING.awarenessCap) {
+        const gain = P.presenceGain * Math.min(1, strength) * (opts?.scale ?? 1) * Math.max(0, dt);
+        perception.awareness = Math.min(HEARING.awarenessCap, perception.awareness + gain);
+    }
+    if (opts?.grace) {
+        perception.awareness = Math.min(perception.awareness, P.graceCap);
+        return true;
+    }
+    if (perception.awareness < P.suspicious) return true;
+    const heard = memory.heard;
+    if (!heard.valid || heard.kind !== "presence" || now - heard.t >= P.presenceRefresh) {
+        heard.valid = true;
+        heard.x = px;
+        heard.z = pz;
+        heard.kind = "presence";
+        heard.t = now;
+        heard.node = node;
+        memory.lastHeardAt = now;
+        const loseSight = opts?.loseSightSeconds ?? P.loseSightSeconds;
+        if (memory.lkp.valid && now - perception.lastSeenAt <= loseSight) {
+            // still on its heels: the chase goes for where the player is, not where it was seen
+            memory.lkp.x = px;
+            memory.lkp.z = pz;
+            memory.lkp.t = now;
+            memory.lkp.node = node;
+            memory.lkpVel.x = 0;
+            memory.lkpVel.z = 0;
+        }
+    }
+    return true;
 }
 
 /**

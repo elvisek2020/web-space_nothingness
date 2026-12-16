@@ -500,6 +500,10 @@ export function fromWorldData(world, options = {}) {
         doorCount: doors.length,
         roomLinks,
     });
+    // v7: the walk grid knows the node of every floor cell (walkGrid.navNode, the same dense
+    // indices as world.nav.nodes): actors are located by it, not by the Euclidean nearest node
+    // that may sit behind a shelf (hotfix AI-2).
+    if (walkGrid?.navNode && navNodes.every((node, i) => node.index === undefined || node.index === i)) graph.setLocator(walkGrid);
     (world.coverPoints ?? []).forEach((point) => {
         const node = graph.nearestNode(point.x, point.z);
         if (node >= 0) graph.tags[node] |= NODE_TAG.COVER;
@@ -509,7 +513,7 @@ export function fromWorldData(world, options = {}) {
     const startRoom = world.startRoomId ? roomIndex.get(world.startRoomId) ?? -1 : -1;
     const startNode = start ? graph.nearestNode(start.x, start.z) : graph.N > 0 ? 0 : -1;
     const bossRoom = world.bossRoomId ? roomIndex.get(world.bossRoomId) ?? -1 : -1;
-    const classReach = [0, 0, 0, 0];
+    const classReach = SIZE_CLASS_WIDTH.map(() => 0);
     let maxSizeClass = 0;
     if (startNode >= 0) {
         // Floor nodes only: duct nodes need canVent and do not decide the size classes.

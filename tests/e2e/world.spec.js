@@ -534,6 +534,8 @@ test("N5 minimap tracks the player, reveals rooms and opens the station map", as
     expect(opened.routePoints).toBeGreaterThan(1);
     await expect(page.locator("#map-legend li")).toHaveCount(13);
     await expect(page.locator("#map-legend")).toContainText("Poslední vetřelci");
+    // MAP-1: the legend says where the sensor shows enemies.
+    await expect(page.locator("#map-legend")).toContainText("Vetřelci v dosahu senzoru (jen prozkoumané prostory)");
     // GAME-6: nothing of the HUD's left column, the centre messages or the sensor lies over the map.
     await expect(page.locator("#hud")).toHaveClass(/map-open/);
     await expect(page.locator(".hud-left-stack")).toBeHidden();
@@ -577,4 +579,184 @@ test("GAME-4 / GAME-6 motion sensor lies on the minimap; no HUD overlap in small
         expect(34 * scale, tag).toBeLessThanOrEqual(minimap.width / 2);
     }
     await expect(page.locator("#radar")).not.toHaveClass(/radar-standalone/);
+});
+
+test("MAP-1 the motion sensor and the station map show enemies only in revealed rooms, also after the terminal's plan", async ({ page }) => {
+    test.setTimeout(90_000);
+    await openTestGame(page, { level: 2 });
+    const frames = (count) => page.evaluate(async (n) => {
+        for (let index = 0; index < n; index += 1) await new Promise((resolve) => requestAnimationFrame(resolve));
+    }, count);
+    const dots = () => page.locator("#radar .radar-dot:not([hidden])");
+    const markers = () => page.evaluate(() => window.__game.getMinimapState().markers);
+
+    // A sessile enemy (it never moves) in a room the map does not show yet, well inside the
+    // sensor's range (34 m).
+    const placed = await page.evaluate(() => {
+        const game = window.__game;
+        game.setGodmode(true);
+        game.setPerceptionEnabled(false);
+        const start = game.getWorldSummary().startRoomId;
+        const state = game.getMinimapState();
+        const player = game.getPlayerPos();
+        const distance = (room) => Math.hypot(room.anchor.x - player.x, room.anchor.z - player.z);
+        // A free spot of the room 3 m from its anchor: the player will stand on the anchor,
+        // and his arrow must not cover the enemy's marker on the station map.
+        const spotOf = (room) => [[3, 0], [-3, 0], [0, 3], [0, -3]]
+            .map(([dx, dz]) => ({ x: room.anchor.x + dx, z: room.anchor.z + dz }))
+            .find((spot) => spot.x > room.bounds.minX + 1 && spot.x < room.bounds.maxX - 1
+                && spot.z > room.bounds.minZ + 1 && spot.z < room.bounds.maxZ - 1
+                && game.isWalkable(spot.x, spot.z) && !game.isInsideAnyCollider({ x: spot.x, y: 0, z: spot.z }));
+        const target = game.getRooms()
+            .filter((room) => room.id !== start && room.zone === "room" && !state.revealedRoomIds.includes(room.id))
+            .filter((room) => distance(room) < 28 && game.getNavPath(start, room.id).length > 0 && spotOf(room))
+            .sort((a, b) => distance(a) - distance(b))[0];
+        if (!target) return null;
+        const spot = spotOf(target);
+        const id = game.spawnEnemyForTest("shrieker", spot.x, spot.z);
+        game.tickGame(0.2);
+        const enemy = game.getEnemies().find((item) => item.id === id);
+        return { start, roomId: target.id, distance: distance(target), enemy, revealed: state.revealedRoomIds };
+    });
+    expect(placed).not.toBeNull();
+    expect(placed.enemy.roomId).toBe(placed.roomId);
+    expect(placed.enemy.inVent).toBe(false);
+    expect(placed.distance).toBeLessThan(34);
+    expect(placed.revealed).toContain(placed.start);
+
+    // Unrevealed room: no dot on the corner sensor, no marker on the station map.
+    await frames(4);
+    await expect(page.locator("#radar")).toBeVisible();
+    await expect(dots()).toHaveCount(0);
+    expect(await markers()).toMatchObject({ enemies: 0, enemiesHidden: 1 });
+    const mapPixels = () => page.evaluate(() => {
+        // Pixels of the enemy marker's fill colour (#ff4057) on the station map.
+        const canvas = document.getElementById("map-overlay-canvas");
+        const data = canvas.getContext("2d").getImageData(0, 0, canvas.width, canvas.height).data;
+        let count = 0;
+        for (let i = 0; i < data.length; i += 4) {
+            if (data[i] === 255 && data[i + 1] === 64 && data[i + 2] === 87 && data[i + 3] === 255) count += 1;
+        }
+        return count;
+    });
+    await page.evaluate(() => window.__game.toggleMap(true));
+    await frames(4);
+    expect(await page.evaluate(() => window.__game.getMinimapState().mapDraws)).toBeGreaterThan(0);
+    expect(await mapPixels()).toBe(0);
+    expect(await markers()).toMatchObject({ enemies: 0, enemiesHidden: 1 });
+    await page.evaluate(() => window.__game.toggleMap(false));
+
+    // The player walks there: the room is revealed and the contact appears on both views.
+    const walked = await page.evaluate(({ start, roomId }) => {
+        const game = window.__game;
+        game.walkPath(game.getNavPath(start, roomId), 3);
+        game.tickGame(0.3);
+        return { inside: game.isInsideRoom(roomId), state: game.getMinimapState(), enemies: game.getEnemies().length };
+    }, placed);
+    expect(walked.inside).toBe(true);
+    expect(walked.enemies).toBe(1);
+    expect(walked.state.revealedRoomIds).toContain(placed.roomId);
+    expect(walked.state.markers).toMatchObject({ enemies: 1, enemiesHidden: 0 });
+    await frames(4);
+    await expect(dots()).toHaveCount(1);
+    await expect(dots().first()).toHaveClass(/radar-enemy/);
+    await page.evaluate(() => window.__game.toggleMap(true));
+    await frames(4);
+    const oneMarker = await mapPixels();
+    expect(oneMarker).toBeGreaterThan(0);
+    await page.evaluate(() => window.__game.toggleMap(false));
+    await frames(3);
+
+    // A second enemy in a room that is still black stays hidden next to the shown one …
+    const second = await page.evaluate(() => {
+        const game = window.__game;
+        const state = game.getMinimapState();
+        const player = game.getPlayerPos();
+        const distance = (room) => Math.hypot(room.anchor.x - player.x, room.anchor.z - player.z);
+        // 3 m from the anchor again: the player will stand on the anchor to reveal the room.
+        const spotOf = (room) => [[3, 0], [-3, 0], [0, 3], [0, -3]]
+            .map(([dx, dz]) => ({ x: room.anchor.x + dx, z: room.anchor.z + dz }))
+            .find((spot) => spot.x > room.bounds.minX + 1 && spot.x < room.bounds.maxX - 1
+                && spot.z > room.bounds.minZ + 1 && spot.z < room.bounds.maxZ - 1
+                && game.isWalkable(spot.x, spot.z) && !game.isInsideAnyCollider({ x: spot.x, y: 0, z: spot.z }));
+        const target = game.getRooms()
+            .filter((room) => room.zone === "room" && !state.revealedRoomIds.includes(room.id) && distance(room) < 28)
+            .filter((room) => game.isWalkable(room.anchor.x, room.anchor.z)
+                && !game.isInsideAnyCollider({ x: room.anchor.x, y: 0, z: room.anchor.z }) && spotOf(room))
+            .sort((a, b) => distance(a) - distance(b))[0];
+        if (!target) return null;
+        const spot = spotOf(target);
+        const id = game.spawnEnemyForTest("shrieker", spot.x, spot.z);
+        game.tickGame(0.1);
+        const enemy = game.getEnemies().find((item) => item.id === id);
+        return { roomId: target.id, anchor: target.anchor, enemy, markers: game.getMinimapState().markers };
+    });
+    expect(second).not.toBeNull();
+    expect(second.enemy.roomId).toBe(second.roomId);
+    expect(second.markers).toMatchObject({ enemies: 1, enemiesHidden: 1 });
+    await frames(4);
+    await expect(dots()).toHaveCount(1);
+    await page.evaluate(() => window.__game.toggleMap(true));
+    await frames(4);
+    // The station map is static here (nothing moves): exactly the pixels of the one marker.
+    expect(await mapPixels()).toBe(oneMarker);
+    await page.evaluate(() => window.__game.toggleMap(false));
+    await frames(3);
+
+    // … and the terminal's plan changes nothing about that. The plan makes every room known
+    // (an outline with "?" on the map), but the room is not revealed: the sensor and the
+    // station map still show only the contact of the explored room.
+    const plan = await page.evaluate(() => {
+        const game = window.__game;
+        const back = game.getPlayerPos();
+        const before = game.getMinimapState();
+        const activated = game.activateTerminalForTest();
+        game.setPlayerPos(back.x, back.z);
+        game.tickGame(0.1);
+        return { activated, before, state: game.getMinimapState() };
+    });
+    expect(plan.activated).toBe(true);
+    expect(plan.before.knownAll).toBe(false);
+    expect(plan.state.knownAll).toBe(true);
+    expect(plan.state.knownRooms).toBe(plan.state.totalRooms);
+    expect(plan.state.revealedRoomIds).toEqual(plan.before.revealedRoomIds);
+    expect(plan.state.revealedRoomIds).not.toContain(second.roomId);
+    expect(plan.state.revealedRatio).toBe(plan.before.revealedRatio);
+    expect(plan.state.markers).toMatchObject({ enemies: 1, enemiesHidden: 1 });
+    await frames(4);
+    await expect(dots()).toHaveCount(1);
+    await page.evaluate(() => window.__game.toggleMap(true));
+    await frames(4);
+    // Still one enemy marker on the station map. The unlocked arena's ring is drawn in the
+    // same red, so the pixel count with the plan is the baseline of the reveal below.
+    expect(await markers()).toMatchObject({ enemies: 1, enemiesHidden: 1 });
+    const withPlan = await mapPixels();
+    expect(withPlan).toBeGreaterThanOrEqual(oneMarker);
+    await page.evaluate(() => window.__game.toggleMap(false));
+    await frames(3);
+    await expect(dots()).toHaveCount(1);
+
+    // One step into that room reveals it (a visit); back in the first room both contacts show.
+    const visited = await page.evaluate(({ anchor }) => {
+        const game = window.__game;
+        const back = game.getPlayerPos();
+        game.setPlayerPos(anchor.x, anchor.z);
+        game.tickGame(1 / 60);
+        game.setPlayerPos(back.x, back.z);
+        game.tickGame(1 / 60);
+        return { state: game.getMinimapState(), enemies: game.getEnemies().length };
+    }, second);
+    expect(visited.enemies).toBe(2);
+    expect(visited.state.revealedRoomIds).toContain(second.roomId);
+    expect(visited.state.markers).toMatchObject({ enemies: 2, enemiesHidden: 0 });
+    await frames(4);
+    await expect(dots()).toHaveCount(2);
+    await page.evaluate(() => window.__game.toggleMap(true));
+    await frames(4);
+    // The reveal adds one marker (same shape as the first; edge pixels vary with the sub-pixel
+    // position): the contact was not on the station map while its room was only known.
+    const added = await mapPixels() - withPlan;
+    expect(added).toBeGreaterThan(oneMarker * 0.5);
+    expect(added).toBeLessThan(oneMarker * 1.5);
+    await page.evaluate(() => window.__game.toggleMap(false));
 });

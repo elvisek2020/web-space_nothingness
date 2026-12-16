@@ -222,6 +222,90 @@ export class NavGraph {
 
         this._buildNodeGrid(data.gridCell ?? NAV_GRID_CELL);
         this.roomHops = this._computeRoomHops(data.roomLinks ?? null);
+        // Walk grid of the world (setLocator): which node a point on the floor belongs to.
+        this.locator = null;
+    }
+
+    /**
+     * Installs the world's walk grid (v7: { cellSize, originX, originZ, cols, rows, cells,
+     * navNode }) as the point → node map. walkGrid.navNode holds the geodesically nearest
+     * node of every floor cell (reachable on foot without crossing a wall or a prop), with
+     * the same dense indices as this graph. Without it nodeAt() is the Euclidean nearest.
+     */
+    setLocator(walkGrid) {
+        const ok = walkGrid?.navNode && walkGrid.cells && walkGrid.cols > 0 && walkGrid.rows > 0;
+        this.locator = ok ? walkGrid : null;
+        return this.locator !== null;
+    }
+
+    /** Walk-grid cell index of a point, −1 outside the grid or without a locator. */
+    _locatorCell(x, z) {
+        const grid = this.locator;
+        if (grid === null) return -1;
+        const cell = grid.cellSize || 0.5;
+        const c = Math.floor((x - grid.originX) / cell + 1e-6);
+        const r = Math.floor((z - grid.originZ) / cell + 1e-6);
+        if (c < 0 || r < 0 || c >= grid.cols || r >= grid.rows) return -1;
+        return r * grid.cols + c;
+    }
+
+    /** true when (x, z) lies on free floor of the walk grid (false without a locator). */
+    floorAt(x, z) {
+        const k = this._locatorCell(x, z);
+        return k >= 0 && this.locator.cells[k] === 1;
+    }
+
+    /**
+     * Walks the straight line a → b over the walk grid and stops in front of the first cell
+     * that is not free floor (wall, prop, outside). out = the last free point; returns true
+     * when the whole segment is free. Without a locator the line is never cut.
+     */
+    walkRay(ax, az, bx, bz, out) {
+        out.x = bx;
+        out.z = bz;
+        if (this.locator === null) return true;
+        const dx = bx - ax;
+        const dz = bz - az;
+        const length = Math.sqrt(dx * dx + dz * dz);
+        const steps = Math.max(1, Math.ceil(length / 0.25));
+        const cells = this.locator.cells;
+        const own = this._locatorCell(ax, az);
+        let lastX = ax;
+        let lastZ = az;
+        for (let i = 1; i <= steps; i += 1) {
+            const t = i / steps;
+            const x = ax + dx * t;
+            const z = az + dz * t;
+            const k = this._locatorCell(x, z);
+            if (k !== own && (k < 0 || cells[k] !== 1)) {
+                out.x = lastX;
+                out.z = lastZ;
+                return false;
+            }
+            lastX = x;
+            lastZ = z;
+        }
+        return true;
+    }
+
+    /**
+     * Node of an actor standing at (x, z): the node its floor cell belongs to (hotfix AI-2:
+     * the Euclidean nearest node may sit behind a shelf or a wall, and a path that starts or
+     * ends there leads straight into the obstacle). Falls back to nearestNode() off the floor
+     * or without a locator. The straight distance to the node lands in lastNearestDist.
+     */
+    nodeAt(x, z) {
+        const k = this._locatorCell(x, z);
+        if (k >= 0) {
+            const v = this.locator.navNode[k];
+            if (v >= 0 && v < this.N && this.kind[v] !== NODE_KIND.VENT) {
+                const dx = this.x[v] - x;
+                const dz = this.z[v] - z;
+                this.lastNearestDist = Math.sqrt(dx * dx + dz * dz);
+                return v;
+            }
+        }
+        return this.nearestNode(x, z);
     }
 
     createSearchState() {

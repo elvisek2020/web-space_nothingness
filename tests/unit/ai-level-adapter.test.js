@@ -240,7 +240,8 @@ describe("fromWorldData on the v7 station (9 sectors)", () => {
 
     it("caps the nav size class to what reaches the whole station", () => {
         navs.forEach(({ nav }) => {
-            expect(navSizeClass(nav, 3)).toBe(nav.maxSizeClass);
+            expect(navSizeClass(nav, 4)).toBe(nav.maxSizeClass);
+            expect(nav.classReach.length).toBe(SIZE_CLASS_WIDTH.length);
             expect(navSizeClass(nav, 0)).toBe(0);
         });
     });

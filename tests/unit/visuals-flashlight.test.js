@@ -285,6 +285,143 @@ describe("flashlight", () => {
         expect(countSceneLights(ctx.scene)).toEqual(lightsBefore);
     });
 
+    // REN-1 (hotfix v7.1): running through a door flashed and then left the room behind it
+    // dark for a moment. The collision calls a door closed below openness 0.6, whatever the beam
+    // meets: the beam was dimmed while it already shone through the gap of a sliding door, went
+    // to full power onto the leaf of a hatch still in front of the lamp, and took a quarter of
+    // a second to recover.
+    describe("near-surface dimming at doors (REN-1)", () => {
+        /**
+         * A door 1.5 m in front (−z) of the camera, a wall 9 m behind it. The collision reports
+         * the door until its openness reaches 0.6 (world/doors.js DOOR_RULES.closedBelow).
+         */
+        function doorWorld({ variant = "standard", openness = 0, hooks = true } = {}) {
+            const state = { openness };
+            const door = { id: "door-1", x: 0, z: -1.5, width: 2, height: 2.4, axis: "x", kind: "bulkhead", variant };
+            return {
+                state,
+                doors: [door],
+                worldHooks: hooks ? { doors: { getOpenness: (id) => (id === door.id ? state.openness : 1), isLocked: () => false } } : null,
+                collision: {
+                    hasLineOfSight: () => true,
+                    raycastCircle(ax, az, bx, bz, radius, out) {
+                        const length = Math.hypot(bx - ax, bz - az);
+                        const closed = state.openness < 0.6;
+                        const hit = closed ? 1.5 : 9;
+                        if (length < hit) return false;
+                        out.t = hit / length;
+                        out.colliderType = closed ? "door" : "static";
+                        return true;
+                    },
+                },
+            };
+        }
+        const settled = (world, setup = () => {}) => {
+            const ctx = makeCtx();
+            ctx.level.world = world;
+            setup(ctx);
+            const controller = controllerFor(ctx);
+            const system = controller.createSectorSystem(ctx);
+            run(system, 120);
+            return { ctx, controller, system };
+        };
+        const dimmedAt = (distance) => Math.max(FLASHLIGHT.near.min, (distance / FLASHLIGHT.near.range) ** FLASHLIGHT.decay);
+
+        it("a closed door dims the beam like a wall", () => {
+            expect(FLASHLIGHT.near.doorLeaves).toBe(true);
+            const { controller } = settled(doorWorld({ openness: 0 }));
+            expect(controller.surfaceDistance).toBeCloseTo(1.5, 5);
+            expect(controller.dimDistance).toBeCloseTo(1.5, 5);
+            expect(controller.nearScale).toBeCloseTo(dimmedAt(1.5), 3);
+            expect(controller.state().dimDistance).toBeCloseTo(1.5, 5);
+        });
+
+        it("a sliding door stops dimming as soon as the beam passes between its leaves", () => {
+            // Openness 0.3: the collision still calls it closed, the gap is 2 × 0.28 m wide.
+            const { controller, ctx, system } = settled(doorWorld({ openness: 0.3 }));
+            expect(controller.surfaceDistance).toBeCloseTo(1.5, 5); // toe-in and bounce keep the collision's view
+            expect(controller.dimDistance).toBe(Infinity);
+            expect(controller.nearScale).toBe(1);
+            // Aimed 0.5 m beside the middle of the door the beam still lands on a leaf …
+            ctx.camera.position.x = 0.5;
+            run(system, 120);
+            expect(controller.dimDistance).toBeCloseTo(1.5, 5);
+            expect(controller.nearScale).toBeCloseTo(dimmedAt(1.5), 3);
+            // … until the leaves have moved that far apart (gap = openness × 1.06 − 0.04).
+            ctx.level.world.state.openness = 0.55;
+            run(system, 120);
+            expect(controller.dimDistance).toBe(Infinity);
+            expect(controller.nearScale).toBe(1);
+        });
+
+        it("a hatch keeps dimming until its rising leaf has left the beam, whatever the collision says", () => {
+            // Openness 0.65: the collision calls the door open, but the lower edge of the leaf is
+            // at 0.65 × 0.98 × 2.4 = 1.53 m, below the beam (eye height 1.6 m).
+            const { controller, ctx, system } = settled(doorWorld({ variant: "hatch", openness: 0.65 }));
+            expect(controller.surfaceDistance).toBeCloseTo(9, 5);
+            expect(controller.dimDistance).toBeCloseTo(1.5, 5);
+            expect(controller.nearScale).toBeCloseTo(dimmedAt(1.5), 3);
+            ctx.level.world.state.openness = 0.75; // lower edge at 1.76 m: the beam passes under it
+            run(system, 120);
+            expect(controller.dimDistance).toBeCloseTo(9, 5); // the wall behind the door, out of the dimming range
+            expect(controller.nearDistance).toBe(Infinity);
+            expect(controller.nearScale).toBe(1);
+        });
+
+        it("measures the leaf along the beam: beside the opening, behind the camera and out of reach it is not hit", () => {
+            const world = doorWorld({ openness: 0 });
+            const { controller, ctx } = settled(world);
+            const hooks = world.worldHooks.doors;
+            const reach = FLASHLIGHT.near.range;
+            expect(controller.leafDistance(world.doors, hooks, reach)).toBeCloseTo(1.5, 5);
+            ctx.camera.position.x = 1.4; // the wall beside the opening (the collision ray's business)
+            expect(controller.leafDistance(world.doors, hooks, reach)).toBe(Infinity);
+            ctx.camera.position.set(0, 1.6, -3); // the door is behind the camera
+            expect(controller.leafDistance(world.doors, hooks, reach)).toBe(Infinity);
+            ctx.camera.position.set(0, 1.6, 3); // 4.5 m away: beyond the dimming range
+            expect(controller.leafDistance(world.doors, hooks, reach)).toBe(Infinity);
+            // A door of kind "open" has no leaf; a door along z is met by a beam along x.
+            ctx.camera.position.set(0, 1.6, 0);
+            expect(controller.leafDistance([{ ...world.doors[0], kind: "open" }], hooks, reach)).toBe(Infinity);
+            expect(controller.leafDistance([{ ...world.doors[0], axis: "z", x: 0, z: -1.5 }], hooks, reach)).toBe(Infinity);
+        });
+
+        it("without door hooks the collision's door hit dims the beam as before", () => {
+            const { controller } = settled(doorWorld({ openness: 0.3, hooks: false }));
+            expect(controller.dimDistance).toBeCloseTo(1.5, 5);
+            expect(controller.nearScale).toBeCloseTo(dimmedAt(1.5), 3);
+        });
+
+        it("recovers faster than it dims", () => {
+            expect(FLASHLIGHT.near.rateUp).toBeGreaterThanOrEqual(FLASHLIGHT.near.rate * 2);
+            const world = doorWorld({ openness: 1 });
+            const { controller, system } = settled(world);
+            expect(controller.nearScale).toBe(1);
+            const dt = 1 / 60;
+            const target = dimmedAt(1.5);
+            // The door closes in front of the lamp: 0.1 s after the probe saw it the beam has
+            // gone about half of the way down.
+            world.state.openness = 0;
+            run(system, FLASHLIGHT.near.probeFrames, dt); // at most one probe interval until it is seen
+            const startDim = controller.nearScale;
+            run(system, 6, dt);
+            const dimmed = (startDim - controller.nearScale) / (startDim - target);
+            expect(dimmed).toBeGreaterThan(0.4);
+            expect(dimmed).toBeLessThan(0.7);
+            run(system, 120, dt);
+            expect(controller.nearScale).toBeCloseTo(target, 3);
+            // It opens: 0.1 s after the probe saw the gap the beam is back above 85 % of the way.
+            world.state.openness = 1;
+            run(system, FLASHLIGHT.near.probeFrames, dt);
+            const startUp = controller.nearScale;
+            run(system, 6, dt);
+            const recovered = (controller.nearScale - startUp) / (1 - startUp);
+            expect(recovered).toBeGreaterThan(0.85);
+            run(system, 60, dt);
+            expect(controller.nearScale).toBe(1);
+        });
+    });
+
     it("caps the near spot, softens its edge and follows the exposure only weakly (VIS-5)", () => {
         // Round 2: the cookie carries the falloff (hot core, wide spill), the cone only fades its rim.
         expect(FLASHLIGHT.angleDeg).toBeGreaterThanOrEqual(34);

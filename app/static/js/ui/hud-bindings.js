@@ -274,7 +274,12 @@ export function createFeedbackSystem(ctx) {
     };
 }
 
-/** Motion tracker in the HUD (order 1200); DOM only, so tickGame skips it. */
+/**
+ * Motion tracker in the HUD (order 1200); DOM only, so tickGame skips it. MAP-1: the
+ * minimap's sensorMask keeps contacts off the rooms that are not revealed yet, the ones
+ * known only from the terminal's plan included (null without a minimap: the standalone
+ * disc shows every contact in range).
+ */
 export function createRadarSystem(ctx) {
     return {
         id: "hudRadar",
@@ -288,6 +293,7 @@ export function createRadarSystem(ctx) {
                 level?.pickups?.getRadarEntities() || [],
                 level?.survivors?.getRadarEntities() || [],
                 t,
+                level?.minimap?.sensorMask ?? null,
             );
         },
     };

@@ -92,10 +92,22 @@ export const BRAIN = Object.freeze({
     investigateRunAwareness: 0.8,
     investigateWalkScale: 1.4,
     investigateTimeout: 25,
+    // an investigator that has not moved investigateProgress m for investigateStallSeconds
+    // cannot get to its point (out of reach for this body): stimuli within unreachableRadius m
+    // of it are ignored for unreachableSeconds (it searches around instead of standing there)
+    investigateProgress: 0.4,
+    investigateStallSeconds: 2.5,
+    unreachableRadius: 2.5,
+    unreachableSeconds: 8,
     // CHASE after losing sight: goal = lkp + lkpVel × 1.5 s
     chasePredictSeconds: 1.5,
     engageHysteresis: 0.5,
     attackFacingDeg: 45,
+    // ranged types: a back-off step (m) and how long its target is kept (s); crowded inside the
+    // attack's minimum range for pointBlankSeconds (or cornered) → the attack is used anyway
+    backOffStep: 2.5,
+    backOffHold: 0.5,
+    pointBlankSeconds: 1,
     // calm behaviours
     idleMin: 2,
     idleMax: 6,
@@ -123,6 +135,7 @@ export const BRAIN = Object.freeze({
     searchLookSeconds: 1.6,
     searchHeadDeg: 80,
     searchBodyDeg: 90,
+    searchStrollRadius: 10,
     // RETREAT / RECOVER
     retreatArrive: 1.5,
     retreatRecheck: 1.5,
@@ -196,7 +209,15 @@ export const TACTICS = Object.freeze({
     corneredImprovement: 8,
     corneredPlayerDistance: 15, // "cornered" needs the player this close by graph
     searchRadius: 18,
-    searchMax: 4,
+    // 4 rooms around + up to searchLocal nodes of the room where the player was lost (hotfix
+    // AI-2: the searcher walks round the shelves of that room first instead of looking about
+    // on the spot), searchLocalMin–searchLocalMax m away by graph, ≥ searchLocalSpread m apart
+    searchMax: 6,
+    searchRooms: 4,
+    searchLocal: 2,
+    searchLocalMin: 2.5,
+    searchLocalMax: 14,
+    searchLocalSpread: 4,
     searchDirectionBonus: 0.3,
     searchMinSpread: 6,
     ambushRadius: 20,

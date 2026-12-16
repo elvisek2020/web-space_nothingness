@@ -1,0 +1,100 @@
+/* [B] Modal confirmation dialog (UI-M1, js/ui/dialog.js): the game's own question in place of
+   window.confirm. A <dialog> opened with showModal(): the browser draws it in the top layer
+   (above every screen, the HUD and the fullscreen element) and makes the page under it inert.
+   The card, the heading and the buttons are the pause screen's (.game-card, .btn in game.css);
+   only the dialog box, its backdrop and the button row live here. CSP: no inline styles. */
+
+.confirm-dialog {
+    /* A modal dialog is position: fixed with inset 0 (user agent); the auto margin centres
+       it. It must be set here: the reset of app.css (margin 0 on every element) removes
+       the default. */
+    margin: auto;
+    width: min(520px, calc(100vw - 1.5rem));
+    max-width: none;
+    max-height: calc(100vh - 1.5rem);
+    max-height: calc(100dvh - 1.5rem);
+    padding: 0;
+    border: 0;
+    overflow: auto;
+    color: var(--color-text);
+    background: transparent;
+}
+
+.confirm-dialog::backdrop {
+    background: rgba(1, 5, 9, 0.8);
+    backdrop-filter: blur(3px);
+}
+
+.confirm-dialog .confirm-card {
+    width: 100%;
+    margin: 0;
+    /* Opaque: the pause card under the backdrop must not read through the question. */
+    background: #05121a;
+    border-color: rgba(32, 227, 210, 0.55);
+}
+
+.confirm-dialog .confirm-card p {
+    margin-bottom: 0;
+    color: var(--color-text);
+    line-height: 1.5;
+}
+
+/* Side by side while both fit, stacked in narrow windows; cancel first (the default focus). */
+.confirm-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.75rem;
+    margin-top: 1.5rem;
+}
+
+.confirm-actions .btn {
+    flex: 1 1 12rem;
+}
+
+/* The irreversible answer wears the pause screen's danger colours (.pause-settings .btn-danger). */
+.confirm-dialog .btn-danger {
+    border: 1px solid rgba(255, 64, 87, 0.7);
+    background: rgba(255, 64, 87, 0.08);
+    color: #ff8a97;
+}
+
+.confirm-dialog .btn-danger:hover {
+    background: rgba(255, 64, 87, 0.18);
+    color: #ffd5da;
+}
+
+.confirm-dialog .btn-danger:focus-visible {
+    outline-color: #ff8a97;
+}
+
+/* Low windows (720p and below, the game runs down to 480 × 320): tighter card. */
+@media (max-height: 800px) {
+    .confirm-dialog .confirm-card {
+        padding: 1rem 1.5rem;
+    }
+
+    .confirm-actions {
+        margin-top: 1rem;
+    }
+}
+
+@media (max-height: 420px) {
+    .confirm-dialog .confirm-card {
+        padding: 0.75rem 1rem;
+    }
+
+    .confirm-dialog .confirm-card::before {
+        margin-bottom: 0.5rem;
+    }
+
+    .confirm-dialog .confirm-card h2 {
+        margin-bottom: 0.5rem;
+        font-size: 1.1rem;
+    }
+
+    .confirm-actions .btn {
+        min-height: 40px;
+        padding-top: 0.5rem;
+        padding-bottom: 0.5rem;
+    }
+}

@@ -6,7 +6,7 @@ import { gameplayColliders, isInsideAnyCollider } from "../collision.js";
 import { placeTurret, useInteraction } from "../game/interactions.js";
 import { createLevelRuntime } from "../game/level-runtime.js";
 import { registerKill, registerRun } from "../game/scoring.js";
-import { attachRenderer, completeLevel, continueToNextLevel, finishRun } from "../game/session.js";
+import { attachRenderer, completeLevel, continueToNextLevel, finishRun, pauseGame } from "../game/session.js";
 import { showScreen } from "../ui/screens.js";
 
 /** Starts a test run on the first call (renderer, run token, sector 1 without enemies). */
@@ -179,6 +179,14 @@ export function coreApi(ctx) {
             if (score !== null) ctx.player.score = score;
             ctx.session.sessionActive = true;
             await finishRun(ctx, false);
+        },
+        /**
+         * Pause screen as a lost pointer lock (Esc) shows it; test mode has no pointer lock
+         * (UI-M1: the confirmation dialog of "Vzdát misi" opens from this screen).
+         * @returns {boolean} true when the game was paused
+         */
+        pauseForTest() {
+            return pauseGame(ctx);
         },
         forceLevelComplete() {
             completeLevel(ctx);

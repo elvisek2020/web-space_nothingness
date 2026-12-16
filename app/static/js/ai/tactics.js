@@ -417,17 +417,20 @@ export class Tactics {
     // -------------------------------------------------------- search
 
     /**
-     * Search points (doc 03, 8.5): up to `max` nodes from different rooms within
+     * Search points (doc 03, 8.5): first up to `local` floor nodes of the room where the
+     * player was lost (searchLocalMin–searchLocalMax m by graph, spread apart, nearest
+     * first: the searcher walks round that room), then nodes from different rooms within
      * `radius` m by graph of lkpNode, sorted by (1) not searched recently
      * (memory.visitedAt), (2) towards lkpVel (up to −30 % distance), (3) distance.
      * One node per room: the room anchor when reachable, else its nearest node.
-     * opts: { memory, now, dirX, dirZ, radius = 18, max = 4, sizeClass, canVent }
+     * opts: { memory, now, dirX, dirZ, radius = 18, max = 6, rooms = 4, local = 2, sizeClass, canVent }
      * Returns the count written into out (Int32Array).
      */
     searchPoints(lkpNode, opts, out) {
         const graph = this.graph;
         if (lkpNode < 0) return 0;
-        const max = Math.min(opts?.max ?? TACTICS.searchMax, out.length);
+        const total = Math.min(opts?.max ?? TACTICS.searchMax, out.length);
+        const localMax = Math.min(opts?.local ?? TACTICS.searchLocal, total);
         const memory = opts?.memory ?? null;
         const now = opts?.now ?? 0;
         let dirX = opts?.dirX ?? 0;
@@ -445,6 +448,33 @@ export class Tactics {
             this.search,
         );
         this.stats.searches += 1;
+        // --- the room where the player was lost: nodes around the shelves, nearest first
+        let count = 0;
+        const home = graph.room[lkpNode];
+        const lkpX = graph.x[lkpNode];
+        const lkpZ = graph.z[lkpNode];
+        const spread2 = TACTICS.searchLocalSpread * TACTICS.searchLocalSpread;
+        while (home >= 0 && count < localMax) {
+            let best = -1;
+            let bestDist = Infinity;
+            for (let v = 0; v < graph.N; v += 1) {
+                if (graph.room[v] !== home || !this.search.reached(v)) continue;
+                if (graph.kind[v] !== NODE_KIND.ROOM && graph.kind[v] !== NODE_KIND.CORRIDOR) continue;
+                const d = this.search.dist(v);
+                if (d < TACTICS.searchLocalMin || d > TACTICS.searchLocalMax || d >= bestDist) continue;
+                let ok = (graph.x[v] - lkpX) ** 2 + (graph.z[v] - lkpZ) ** 2 >= TACTICS.searchLocalMin * TACTICS.searchLocalMin;
+                for (let j = 0; j < count && ok; j += 1) {
+                    ok = (graph.x[v] - graph.x[out[j]]) ** 2 + (graph.z[v] - graph.z[out[j]]) ** 2 >= spread2;
+                }
+                if (!ok) continue;
+                best = v;
+                bestDist = d;
+            }
+            if (best < 0) break;
+            out[count++] = best;
+        }
+        const localCount = count;
+        const max = Math.min(total, localCount + (opts?.rooms ?? TACTICS.searchRooms));
         const pick = this._roomPick;
         const rooms = this._rooms;
         let roomCount = 0;
@@ -477,17 +507,19 @@ export class Tactics {
             if (memory && wasVisited(memory, r, now)) s += 1e6; // searched recently → last
             score[i] = s;
         }
-        let count = 0;
-        while (count < max && count < roomCount) {
+        while (count < max) {
             let best = -1;
             for (let i = 0; i < roomCount; i += 1) {
                 if (rooms[i] < 0) continue;
                 if (best < 0 || score[i] < score[best]) best = i;
             }
             if (best < 0) break;
-            out[count++] = pick[rooms[best]];
+            const node = pick[rooms[best]];
             pick[rooms[best]] = -1;
             rooms[best] = -1;
+            let fresh = true;
+            for (let j = 0; j < localCount && fresh; j += 1) fresh = out[j] !== node;
+            if (fresh) out[count++] = node;
         }
         for (let i = 0; i < roomCount; i += 1) if (rooms[i] >= 0) pick[rooms[i]] = -1;
         if (count === 0) count = this._spreadPoints(lkpNode, out, max);

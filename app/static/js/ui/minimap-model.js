@@ -607,6 +607,50 @@ export function sensorPixel(dx, dz, scale, half, out = { left: 0, top: 0 }) {
     return out;
 }
 
+/**
+ * MAP-1: the motion sensor shows a contact only in the explored part of the map. The mask
+ * answers "is the room under this point revealed?" from the raster's cell owner (door
+ * passages belong to the room they were split to) and the exploration model's `revealed`
+ * flags: rooms and corridors the player entered or saw through an open door, the same set
+ * that counts into "Prozkoumáno %". A room known only from the terminal's plan (outline and
+ * "?", ExplorationModel#knowAll) is NOT revealed: the plan is a floor plan, not a scan, so
+ * it shows no contact there until the player reveals the room. A point off the floor (walls,
+ * outside the station) is never shown. Enemies in the ducts are filtered by their `inVent`
+ * flag at the call sites (a duct is no room of the map).
+ *
+ * `shows` takes the point object, not two numbers: no double crosses a call (PERF-4), so
+ * the per-frame loop of hud.js#updateRadar stays free of heap numbers.
+ *
+ * @param {{ cols: number, rows: number, cellSize: number, originX: number, originZ: number,
+ *   owner: Int32Array }} raster buildRoomRaster
+ * @param {{ revealed: Uint8Array }} model ExplorationModel
+ * @returns {{ roomAt(point: { x: number, z: number }): number, shows(point: { x: number, z: number }): boolean }}
+ */
+export function createSensorMask(raster, model) {
+    const { cols, rows, owner } = raster;
+    const originX = raster.originX;
+    const originZ = raster.originZ;
+    const invCell = 1 / raster.cellSize;
+    // The typed array itself (never replaced by the model): one load per question.
+    const revealed = model.revealed;
+    /** Room index owning the map cell under the point; −1 off the floor or off the grid. */
+    function roomAt(point) {
+        const col = Math.floor((point.x - originX) * invCell);
+        const row = Math.floor((point.z - originZ) * invCell);
+        // NaN coordinates fail every comparison below except this one.
+        if (!(col >= 0 && row >= 0 && col < cols && row < rows)) return -1;
+        return owner[row * cols + col];
+    }
+    return {
+        roomAt,
+        /** True when the room under the point is revealed (known from the plan is not enough). */
+        shows(point) {
+            const room = roomAt(point);
+            return room >= 0 && revealed[room] === 1;
+        },
+    };
+}
+
 // ------------------------------------------------------------------ route to the objective
 
 /** CSR adjacency + A* scratch of a nav graph, cached per nav object. */
