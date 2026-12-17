@@ -521,7 +521,7 @@ describe("dressing in the v7 lighting rig (D8 + D7)", () => {
         });
         expect(left).toBe(0);
         world.runtime.dispose();
-    });
+    }, 20_000); // dresses and bakes a whole sector: ≈ 1 s locally, 5–6 s on a shared CI runner (default limit 5 s)
 
     it("leaves test mode without kit (LOOK_TEST_OVERRIDES.kitDensity = 0) but with pit skirts and the backdrop", () => {
         const ctx = rigCtx(true);
