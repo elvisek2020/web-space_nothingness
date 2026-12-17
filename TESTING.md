@@ -349,5 +349,11 @@ tedy produkční obsah a vzhled s deterministickým světem; `--lean` přepne na
 profil (jen logika, bez produkčního obsahu). Bez `--gpu` běží na softwarovém SwiftShaderu,
 kde časy snímků nic neříkají a smysl má jen počet shaderů.
 
+Sondy v `scripts/probes/` (jas snímků při chůzi, průchod dveřmi, odlesky ve skle, chování AI
+za rekvizitou, pronásledování a výška bossů) vlastní server nespouštějí: připojí se k ručnímu
+serveru s `ENABLE_TEST_API=true` na portu `PROBE_PORT` (výchozí 4174) a výsledky uloží do
+`test-results/probes/`. Běží v headless Chromiu se skutečnou GPU přes ANGLE Metal, tedy na
+macOS. Přehled je v `CLAUDE.md`, parametry v hlavičce každého skriptu.
+
 Statické assety se servírují s `Cache-Control: no-cache` a HTML odkazuje CSS/JS
 s `?v=<app_version>`, aby se po deployi nemíchaly staré a nové ES moduly.
